@@ -17,6 +17,7 @@ live in [NINJA981/Thanni-Lorry](https://github.com/NINJA981/Thanni-Lorry).
 | Track safety state between GPS fixes | `GET /api/v1/safety/status?journey_id=` |
 | Read the check-in prompt text | `GET /api/v1/events/history` |
 | Answer a safety check / raise an SOS | `POST /api/v1/safety/checkin?journey_id=` |
+| Save, list and remove places where stopping is normal | `POST`, `GET /api/v1/places`, `DELETE /api/v1/places/{id}` |
 | Show whether the phone is reaching the backend | `GET /health` |
 
 Spoken guidance runs through `expo-speech` with the audio priority ladder from
@@ -53,7 +54,9 @@ and re-syncing is a single file copy from the backend repo.
 
 `localhost` on a phone is the phone. The app resolves the backend in this order:
 
-1. the host typed into **Change** on the home screen (session-scoped)
+1. the host typed into **Change** on the home screen (session-scoped). A bare
+   host gets port 8000; an `https://` address is taken as a tunnel and keeps its
+   own port. **Find it automatically** goes back to the steps below
 2. `EXPO_PUBLIC_AURA_API_URL` (see `.env.example`)
 3. the Expo dev-server host — in Expo Go this is already the laptop's LAN IP, so
    the app just swaps in port 8000. This is the path that usually works with no
@@ -79,8 +82,11 @@ thanni-lorry-mobile/
 │   └── JourneyScreen.tsx         # status banner, telemetry, SOS, end journey
 ├── components/
 │   ├── AccessibleButton.tsx      # 64px targets, 96px for safety actions
-│   ├── SafetyStatusBanner.tsx    # plain-language state (AURA_DESIGN.md §11)
-│   ├── SafetyCheckModal.tsx      # full-screen takeover (AURA_DESIGN.md §12)
+│   ├── HoldButton.tsx            # the ten-second SOS hold
+│   ├── SafetyCheckModal.tsx      # full-screen takeover, by tap or by voice (§12)
+│   ├── Notice.tsx                # one look for errors and warnings
+│   ├── ErrorNotice.tsx           # a failure, with the button that helps with it
+│   ├── PlacePanel.tsx            # saved places: set, resize, remove
 │   ├── TelemetryPanel.tsx        # off route / stopped for / arrival
 │   └── ConnectionBadge.tsx       # reporting vs. holding updates
 ├── hooks/
@@ -103,6 +109,21 @@ creation, on-route and off-route location updates, the `SAFE` → `UNUSUAL` →
 `CHECKING` transition that raises the takeover, reading `SAFETY_CHECK_SENT` out
 of the event history, and both `SAFE` and `HELP` check-in answers (the latter
 returning `ESCALATED`). Both platforms bundle clean via `expo export`.
+
+## When something fails
+
+Text on a screen is no warning to someone who cannot see it, so failures that
+affect monitoring are spoken as well as shown:
+
+- **An SOS that does not get through** is retried twice, then says so and offers
+  to open the dialler on 112. The silent panic gesture stays silent: it reports
+  with haptics only.
+- **An answer to a safety check that does not get through** is reported inside
+  the takeover, which covers the rest of the app.
+- **Fifteen seconds without the backend, or thirty without GPS**, is announced
+  once, and again when it comes back.
+- **A journey with no planned route** says so at the start. Only long stops can
+  be noticed without one, not a wrong turn.
 
 ## Known gaps for v2
 
