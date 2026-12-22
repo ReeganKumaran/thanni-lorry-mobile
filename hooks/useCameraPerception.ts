@@ -18,10 +18,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, AppState } from "react-native";
 import type { AppStateStatus } from "react-native";
 import type { CameraView } from "expo-camera";
+import { deleteAsync } from "expo-file-system";
 
 import { EdgeError, outcomeOf, processFrame, spokenFor } from "../services/perception";
 import type { EdgeHazard, ProcessFrameResult } from "../services/perception";
 import { speak } from "../services/speech";
+import { isCalm } from "../constants/safety";
+import type { SafetyState } from "../types/api";
 import { tapFeedback } from "../services/haptics";
 
 // ---------------------------------------------------------------------------
@@ -104,6 +107,8 @@ export type CameraPerception = {
   phase: PerceptionPhase;
   /** Call from CameraView's onCameraReady. */
   onCameraReady: () => void;
+  /** Call from CameraView's onMountError. */
+  onCameraError: () => void;
   /** Chosen from getAvailablePictureSizesAsync; undefined until known. */
   pictureSize: string | undefined;
   /** Last sentence spoken about the ground ahead, for the on-screen line. */
@@ -125,7 +130,7 @@ type Options = {
   /** Raw GPS speed from the journey monitor. Reported, never interpreted. */
   speedMps: number;
   /** The state the backend last sent us. Echoed to the node, never decided here. */
-  safetyState: string;
+  safetyState: SafetyState;
   /** False turns capture off without unmounting the journey screen. */
   enabled: boolean;
 };
@@ -214,8 +219,7 @@ export function useCameraPerception({
   const runningRef = useRef(false);
   // One capture at a time: takePictureAsync does not like being re-entered,
   // and a requested scan must not race the passive loop.
-  const captureRef = useRef(false);
-  const scanSequenceRef = useRef(0);
+  const captureRef = useRef<Promise<unknown> | null>(null);
   const clearRunRef = useRef(0);
   const hazardAnnouncedRef = useRef(false);
 
@@ -243,17 +247,23 @@ export function useCameraPerception({
     })();
   }, []);
 
+  const onCameraError = useCallback(() => {
+    // Without this the strip says "Starting the camera" for the whole walk.
+    setCameraReady(false);
+    setError("The camera couldn't start, so nothing is watching the ground ahead.");
+  }, []);
+
   const announce = useCallback((
     hazards: EdgeHazard[],
-    safetyState: string,
+    safetyState: SafetyState,
     requested = false,
-  ) => {
+  ): boolean => {
     // Worst first, decided by the node (services/edge/pipeline.py sorts on
     // severity, then proximity, then confidence). Taking the head means the
     // phone never ranks hazards itself, and says one thing rather than reading
     // out a list.
     const worst = hazards[0];
-    if (!worst) return;
+    if (!worst) return false;
 
     lastHazardAtRef.current = Date.now();
 
@@ -263,13 +273,14 @@ export function useCameraPerception({
     // put. Pavement is not what they need in that moment, and AURA_DESIGN.md
     // section 32 is explicit that narration must not intrude on a safety
     // event. Frames keep flowing, so the console and the backend still get the
-    // evidence; only the talking stops.
-    if (safetyState !== "SAFE") return;
+    // evidence; only the talking stops — unless they asked, in which case
+    // saying nothing would be the wrong answer to a direct question.
+    if (!requested && !isCalm(safetyState)) return false;
 
     const sentence = worst.recommendation?.trim();
     // No sentence from the node means nothing safe to say. Silence beats
     // inventing wording for a detection we did not classify.
-    if (!sentence) return;
+    if (!sentence) return false;
 
     const key = hazardKey(worst);
     const now = Date.now();
@@ -278,39 +289,56 @@ export function useCameraPerception({
     // out over and over. It must not apply when the traveller has just asked —
     // an unanswered question is the failure this whole affordance exists to fix.
     if (!requested && spokenAt !== undefined && now - spokenAt < HAZARD_REANNOUNCE_MS) {
-      return;
+      return false;
     }
 
     announcedRef.current.set(key, now);
     hazardAnnouncedRef.current = true;
     clearRunRef.current = 0;
-    speak(sentence, "hazard");
+    speak(sentence, "hazard", { repeat: requested });
     // The app's own text-to-speech is a separate pipeline from the screen
     // reader: it can be muted on its own, and it is no use at all to someone
     // reading a braille display. Announce through both.
     AccessibilityInfo.announceForAccessibility(sentence);
     setLastHazardSpoken(sentence);
+    return true;
   }, []);
 
   /**
    * Take one frame and send it. Shared by the passive loop and by an explicit
-   * scan so the two cannot drift apart, and serialised because
-   * takePictureAsync does not tolerate being re-entered.
+   * scan so the two cannot drift apart. Only the shutter is serialised, because
+   * takePictureAsync does not tolerate being re-entered; holding the lock for
+   * the upload as well meant that asking "what's ahead?" mid-upload — most of
+   * the time, while walking — came back as "I couldn't use the camera".
    */
   const captureAndSend = useCallback(
     async (id: string, scanNow = false): Promise<ProcessFrameResult | null> => {
-      if (captureRef.current) return null;
-      captureRef.current = true;
-      try {
-        const photo = await cameraRef.current?.takePictureAsync({
+      while (captureRef.current) {
+        // The schedule can skip a frame. A question waits for its turn.
+        if (!scanNow) return null;
+        await captureRef.current.catch(() => undefined);
+      }
+
+      const capture = Promise.resolve(
+        cameraRef.current?.takePictureAsync({
           quality: JPEG_QUALITY,
           exif: false,
           // The shutter animation is a flash of white on a screen someone may
           // not be looking at, several times a minute.
           shutterSound: false,
-        });
-        if (!photo?.uri) return null;
+        }),
+      );
+      captureRef.current = capture;
 
+      let photo: Awaited<typeof capture>;
+      try {
+        photo = await capture;
+      } finally {
+        captureRef.current = null;
+      }
+      if (!photo?.uri) return null;
+
+      try {
         sequenceRef.current += 1;
         return await processFrame({
           uri: photo.uri,
@@ -323,7 +351,10 @@ export function useCameraPerception({
           scanNow,
         });
       } finally {
-        captureRef.current = false;
+        // Every capture is written to the cache directory and nothing else
+        // clears it: an hour's walk left thousands of photographs of the
+        // street behind, which is a storage problem and a privacy one.
+        void deleteAsync(photo.uri, { idempotent: true }).catch(() => undefined);
       }
     },
     [],
@@ -345,7 +376,6 @@ export function useCameraPerception({
       setScanning(true);
       tapFeedback();
       try {
-        scanSequenceRef.current += 1;
         // scan_now bypasses the node's cadence limiter and its repeat window,
         // so a question always gets an answer.
         const result = await captureAndSend(journeyId, true);
@@ -362,15 +392,18 @@ export function useCameraPerception({
         }
 
         const outcome = outcomeOf(result);
-        if (outcome === "hazard") {
-          announce(result.hazards ?? [], safetyStateRef.current, true);
+        if (
+          outcome === "hazard" &&
+          announce(result.hazards ?? [], safetyStateRef.current, true)
+        ) {
           return;
         }
 
         // The node writes this sentence, including the negative — it says
         // "nothing I can recognise is in your way", never "the path is clear",
         // because it cannot see kerbs, steps or open manholes.
-        const reply = spokenFor(result, outcome);
+        const reply =
+          spokenFor(result, outcome) || "I found something, but I can't describe it.";
         speak(reply, "requested");
         AccessibilityInfo.announceForAccessibility(reply);
         setLastHazardSpoken(reply);
@@ -449,7 +482,7 @@ export function useCameraPerception({
             if (
               hazardAnnouncedRef.current &&
               clearRunRef.current >= CLEAR_AGAIN_AFTER_FRAMES &&
-              safetyStateRef.current === "SAFE"
+              isCalm(safetyStateRef.current)
             ) {
               hazardAnnouncedRef.current = false;
               clearRunRef.current = 0;
@@ -511,7 +544,6 @@ export function useCameraPerception({
     setError(null);
     clearRunRef.current = 0;
     hazardAnnouncedRef.current = false;
-    scanSequenceRef.current = 0;
   }, [journeyId]);
 
   return {
@@ -519,6 +551,7 @@ export function useCameraPerception({
     active: Boolean(journeyId) && enabled && foreground,
     phase,
     onCameraReady,
+    onCameraError,
     pictureSize,
     lastHazardSpoken,
     framesSent,

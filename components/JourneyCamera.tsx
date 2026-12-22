@@ -88,15 +88,17 @@ export function JourneyCamera({ perception }: Props) {
           mute
           pictureSize={perception.pictureSize}
           onCameraReady={perception.onCameraReady}
+          onMountError={perception.onCameraError}
         />
       </View>
 
-      {/* One stop, one announcement, rather than two fragments. Polite, so it
-          waits for anything the screen reader is already saying. */}
+      {/* One stop, one announcement, rather than two fragments. Not a live
+          region: the frame count changes every second, so TalkBack read the
+          whole strip out again on every frame. Everything here that matters is
+          already announced when it happens, by the hook. */}
       <View
         accessible
-        accessibilityLabel={`${describePhase(perception)}. ${describeDetail(perception)}`}
-        accessibilityLiveRegion="polite"
+        accessibilityLabel={`${describePhase(perception, { spoken: true })}. ${describeDetail(perception)}`}
         style={styles.status}
       >
         {/* Two lines: scoping the claim to "broken pavement" made this longer
@@ -125,9 +127,10 @@ export function JourneyCamera({ perception }: Props) {
 export function CheckPathButton({ perception }: Props) {
   return (
     <AccessibleButton
-      label={perception.scanning ? "Looking…" : "Check the path"}
+      label="Check the path"
       variant="secondary"
       busy={perception.scanning}
+      busyLabel="Looking…"
       onPress={perception.scanNow}
       accessibilityHint="Looks at the ground ahead now and says what is there. Finds broken and cracked pavement; it cannot reliably see potholes, kerbs or steps."
     />
@@ -167,10 +170,16 @@ function describeTier(mode: string | null, fps: number | null): string {
   }
 }
 
-function describePhase(perception: CameraPerception): string {
+function describePhase(
+  perception: CameraPerception,
+  { spoken = false }: { spoken?: boolean } = {},
+): string {
   switch (perception.phase) {
     case "running": {
       if (perception.scanning) return "Looking now…";
+      // Rates and counts are evidence for someone looking at the screen; read
+      // aloud they bury the sentence that follows.
+      if (spoken) return describeTier(perception.cadenceMode, null);
       const frames = `${perception.framesSent} frame${perception.framesSent === 1 ? "" : "s"}`;
       return `${describeTier(perception.cadenceMode, perception.cadenceFps)} · ${frames}`;
     }
@@ -179,7 +188,7 @@ function describePhase(perception: CameraPerception): string {
     case "edge-unreachable":
       return "Not watching for broken pavement";
     case "waiting-for-camera":
-      return "Starting the camera";
+      return perception.error ? "Not watching for broken pavement" : "Starting the camera";
     case "no-permission":
       return "Watching for broken pavement is off";
     default:

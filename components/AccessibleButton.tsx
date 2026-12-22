@@ -13,6 +13,8 @@ type Props = {
   hint?: string;
   disabled?: boolean;
   busy?: boolean;
+  /** Shown beside the spinner while busy. Without it only the spinner shows. */
+  busyLabel?: string;
   /** Safety actions get a much taller target than the 44px minimum. */
   size?: "regular" | "safety";
   accessibilityHint?: string;
@@ -40,6 +42,7 @@ export function AccessibleButton({
   hint,
   disabled = false,
   busy = false,
+  busyLabel,
   size = "regular",
   accessibilityHint,
   style,
@@ -51,7 +54,7 @@ export function AccessibleButton({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={busy && busyLabel ? busyLabel : label}
       accessibilityHint={accessibilityHint}
       accessibilityState={{ disabled: inactive, busy }}
       disabled={inactive}
@@ -64,13 +67,21 @@ export function AccessibleButton({
           borderColor: variant === "secondary" ? colors.border : FILL[variant],
         },
         pressed && styles.pressed,
-        inactive && styles.inactive,
+        // A button that is telling you what it is doing has to stay readable.
+        inactive && !(busy && busyLabel) && styles.inactive,
         style,
       ]}
     >
       <View style={styles.content}>
         {busy ? (
-          <ActivityIndicator color={LABEL_COLOR[variant]} />
+          <View style={styles.busy}>
+            <ActivityIndicator color={LABEL_COLOR[variant]} />
+            {busyLabel ? (
+              <Text style={[styles.label, { color: LABEL_COLOR[variant] }]}>
+                {busyLabel}
+              </Text>
+            ) : null}
+          </View>
         ) : (
           <>
             <Text
@@ -104,6 +115,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     gap: space.micro,
+  },
+  busy: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: space.compact,
   },
   pressed: {
     opacity: 0.85,
