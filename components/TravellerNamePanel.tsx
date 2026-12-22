@@ -7,9 +7,10 @@
  * safe (AURA_DESIGN.md §30, §40).
  */
 import { useEffect, useState } from "react";
-import { StyleSheet, Text, TextInput, View } from "react-native";
+import { AccessibilityInfo, StyleSheet, Text, View } from "react-native";
 
 import { AccessibleButton } from "./AccessibleButton";
+import { TextField } from "./TextField";
 import { getDeviceLabel, getTravellerName, setTravellerName } from "../services/device";
 import { colors, fontSize, fontWeight, radius, space } from "../constants/theme";
 
@@ -17,51 +18,74 @@ export function TravellerNamePanel() {
   const [name, setName] = useState("");
   const [saved, setSaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<string | null>(null);
 
   useEffect(() => {
     void getTravellerName().then((stored) => {
       setSaved(stored);
-      setName(stored ?? "");
+      // Reading the file takes a moment; never overwrite what is being typed.
+      setName((typed) => typed || (stored ?? ""));
     });
   }, []);
 
+  const changed = (saved ?? "") !== name.trim();
+
   async function save() {
+    if (busy || !changed) return;
     setBusy(true);
     const next = name.trim();
-    await setTravellerName(next.length > 0 ? next : null);
+    const stored = await setTravellerName(next.length > 0 ? next : null);
     setSaved(next.length > 0 ? next : null);
     setBusy(false);
-  }
 
-  const changed = (saved ?? "") !== name.trim();
+    const line = !stored
+      ? "Saved for now, but this phone couldn't keep it. You'll need to enter it again next time."
+      : next.length > 0
+        ? "Name saved."
+        : "Name removed.";
+    setOutcome(line);
+    AccessibilityInfo.announceForAccessibility(line);
+  }
 
   return (
     <View style={styles.panel}>
-      <Text style={styles.label}>Your name</Text>
+      <Text accessibilityRole="header" style={styles.label}>
+        Your name
+      </Text>
       <Text style={styles.help}>
         Shown to your trusted contact if AURA has to call them. Leave it blank if
         you would rather not — you are monitored exactly the same either way.
       </Text>
 
-      <TextInput
+      <TextField
         value={name}
-        onChangeText={setName}
+        onChangeText={(next) => {
+          setName(next);
+          setOutcome(null);
+        }}
+        onSubmitEditing={() => void save()}
         placeholder="Optional"
-        placeholderTextColor={colors.textSecondary}
         maxLength={60}
+        autoCapitalize="words"
+        autoComplete="name"
+        textContentType="name"
+        returnKeyType="done"
         accessibilityLabel="Your name, optional"
         style={styles.input}
       />
 
-      <Text style={styles.device}>This phone: {getDeviceLabel()}</Text>
+      <Text style={styles.help}>This phone: {getDeviceLabel()}</Text>
 
       {changed ? (
         <AccessibleButton
-          label={busy ? "Saving…" : "Save name"}
-          onPress={save}
-          disabled={busy}
+          label={name.trim().length > 0 ? "Save name" : "Remove name"}
+          onPress={() => void save()}
+          busy={busy}
+          busyLabel="Saving…"
           variant="secondary"
         />
+      ) : outcome ? (
+        <Text style={styles.outcome}>{outcome}</Text>
       ) : null}
     </View>
   );
@@ -81,16 +105,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.semibold,
     color: colors.text,
   },
-  help: { fontSize: fontSize.meta, color: colors.textSecondary },
-  input: {
-    minHeight: 44,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
-    paddingHorizontal: space.compact,
-    fontSize: fontSize.body,
-    color: colors.text,
-    backgroundColor: colors.background,
-  },
-  device: { fontSize: fontSize.meta, color: colors.textMuted },
+  help: { fontSize: fontSize.meta, color: colors.textSecondary, lineHeight: 19 },
+  input: { backgroundColor: colors.background },
+  outcome: { fontSize: fontSize.meta, color: colors.text, lineHeight: 19 },
 });

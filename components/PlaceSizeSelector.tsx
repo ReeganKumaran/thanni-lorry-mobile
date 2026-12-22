@@ -23,7 +23,7 @@ export function PlaceSizeSelector({ value, onChange, disabled = false }: Props) 
             <Pressable
               key={size.key}
               accessibilityRole="radio"
-              accessibilityState={{ selected: active, disabled }}
+              accessibilityState={{ checked: active, disabled }}
               accessibilityLabel={`${size.label}, ${size.meters} metres, ${size.hint}`}
               disabled={disabled}
               onPress={() => onChange(size.key)}

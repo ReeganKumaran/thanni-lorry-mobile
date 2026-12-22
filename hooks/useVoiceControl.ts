@@ -6,6 +6,7 @@ import {
   MIN_CONFIDENCE_BENIGN,
   MIN_CONFIDENCE_HELP,
   isAffirmative,
+  isDecliningHelp,
   isNegative,
   isSafetyCritical,
   isVoiceInputSupported,
@@ -24,6 +25,11 @@ export type VoiceHandlers = {
   describeLocation?: () => string;
   /** Look at the ground ahead now and say what is there. */
   onScan?: () => void;
+  /**
+   * Set while AURA is waiting for "I'm safe" or "I need help". Any other command
+   * is answered with this line instead of being carried out or explained away.
+   */
+  onlyAnswers?: string;
 };
 
 export type VoiceControl = {
@@ -49,11 +55,20 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
   // Set when AURA has asked "did you say you need help?" and is waiting.
   const awaitingHelpConfirmationRef = useRef(false);
   const handlersRef = useRef(handlers);
+  // Covers the gap between the tap and the recogniser starting, while the
+  // permission dialog may be up: a second tap there opened a second session.
+  const openingRef = useRef(false);
+  const mountedRef = useRef(true);
 
   handlersRef.current = handlers;
 
   useEffect(() => {
-    return () => sessionRef.current?.stop();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // Leaving the screen is not something the traveller needs read out.
+      sessionRef.current?.stop({ silent: true });
+    };
   }, []);
 
   const say = useCallback((line: string) => {
@@ -61,16 +76,15 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
     speakUrgent(line);
   }, []);
 
-  /** Raise the SOS, saying so first. Split out so the confirm path can reuse it. */
-  const raiseHelp = useCallback(
-    (onHelp: () => void) => {
-      awaitingHelpConfirmationRef.current = false;
-      activatedFeedback();
-      say("I'm here. I'm notifying your trusted contact now.");
-      onHelp();
-    },
-    [say],
-  );
+  /** Raise the SOS. Split out so the confirm path can reuse it. */
+  const raiseHelp = useCallback((onHelp: () => void) => {
+    awaitingHelpConfirmationRef.current = false;
+    activatedFeedback();
+    // The journey monitor says what is happening, since only it knows whether
+    // the call went through. Saying it here as well cut its own first line off.
+    lastAnswerRef.current = "I'm calling for help.";
+    onHelp();
+  }, []);
 
   const dispatch = useCallback(
     (intent: VoiceIntent, result: VoiceResult) => {
@@ -85,7 +99,10 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
       // An answer to "did you say you need help?".
       if (awaitingHelpConfirmationRef.current) {
         awaitingHelpConfirmationRef.current = false;
-        if (intent.kind === "help" || isAffirmative(result.transcript)) {
+        // "No, I don't need help" contains the word "help". Reading the intent
+        // first raised an SOS on the very answer that declined it.
+        const declined = isDecliningHelp(result.transcript);
+        if (!declined && (intent.kind === "help" || isAffirmative(result.transcript))) {
           if (h.onHelp) {
             raiseHelp(h.onHelp);
             return;
@@ -110,6 +127,16 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
         return;
       }
 
+      if (
+        h.onlyAnswers &&
+        intent.kind !== "help" &&
+        intent.kind !== "safe" &&
+        intent.kind !== "repeat"
+      ) {
+        say(h.onlyAnswers);
+        return;
+      }
+
       // Each screen supplies only the handlers it can honour: the home screen
       // has no journey to escalate, the journey screen has no second one to
       // start. Every branch checks before it speaks, because the answer is the
@@ -122,8 +149,13 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
             say("I can't call for help until a journey is running. Say: take me to home.");
             return;
           }
-          // Confident enough to act on its own.
-          if (scored && confidence >= MIN_CONFIDENCE_HELP) {
+          // Confident enough to act on its own. "I don't need help" is heard
+          // just as confidently, so that gets the question below instead.
+          if (
+            scored &&
+            confidence >= MIN_CONFIDENCE_HELP &&
+            !isDecliningHelp(result.transcript)
+          ) {
             raiseHelp(h.onHelp);
             return;
           }
@@ -131,7 +163,7 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
           // throw away. Ask. A misheard word costs one question; an ignored
           // plea costs everything this product exists to prevent.
           awaitingHelpConfirmationRef.current = true;
-          say("Did you say you need help? Say yes, or hold the red button.");
+          say("Did you say you need help? Say yes, or use the red button.");
           return;
         }
         case "safe":
@@ -139,7 +171,8 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
             say("Nothing is being monitored right now.");
             return;
           }
-          say("Okay. I'll keep monitoring your journey.");
+          // Not "I'll keep monitoring" yet: that is only true once it arrives.
+          say("Okay, letting AURA know you're safe.");
           h.onSafe();
           return;
         case "where":
@@ -187,6 +220,7 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
       sessionRef.current?.stop();
       return;
     }
+    if (openingRef.current) return;
 
     void (async () => {
       if (!isVoiceInputSupported()) {
@@ -194,7 +228,10 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
         return;
       }
 
+      openingRef.current = true;
       const granted = await requestVoicePermission();
+      openingRef.current = false;
+      if (!mountedRef.current) return;
       if (!granted) {
         speak("AURA needs microphone permission to listen.", "requested");
         return;
@@ -216,6 +253,7 @@ export function useVoiceControl(handlers: VoiceHandlers): VoiceControl {
         },
         (message) => {
           setListening(false);
+          if (!message) return;
           cancelledFeedback();
           speak(message, "requested");
         },

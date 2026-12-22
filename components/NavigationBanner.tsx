@@ -8,6 +8,8 @@ type Props = {
   instruction: NavigationInstruction | null;
   /** False when the backend has no route, so there is nothing to guide along. */
   routeMonitoring: boolean;
+  /** Why there is no route, in the backend's words. */
+  planningNote?: string | null;
 };
 
 /**
@@ -53,7 +55,11 @@ function toneFor(maneuver: Maneuver): { border: string; accent: string } {
   return { border: colors.border, accent: colors.text };
 }
 
-export function NavigationBanner({ instruction, routeMonitoring }: Props) {
+export function NavigationBanner({
+  instruction,
+  routeMonitoring,
+  planningNote = null,
+}: Props) {
   /**
    * What assistive technology is told, which changes less often than what is
    * drawn.
@@ -77,7 +83,7 @@ export function NavigationBanner({ instruction, routeMonitoring }: Props) {
     return (
       <View style={styles.container}>
         <Text style={styles.quiet}>
-          No planned route — watching for long stops
+          {planningNote ?? "No planned route — watching for long stops"}
         </Text>
       </View>
     );
@@ -146,6 +152,7 @@ const styles = StyleSheet.create({
   },
   quiet: {
     color: colors.textSecondary,
+    flex: 1,
     fontSize: fontSize.body,
   },
 });

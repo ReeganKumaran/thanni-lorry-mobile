@@ -5,6 +5,8 @@ import type { Telemetry } from "../hooks/useJourneyMonitor";
 
 type Props = {
   telemetry: Telemetry | null;
+  /** False when no route was planned, so there is nothing to be off or late for. */
+  routeMonitoring: boolean;
   etaSeconds: number | null;
   distanceMeters: number | null;
 };
@@ -13,7 +15,8 @@ function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   if (total < 60) return `${total} sec`;
   const minutes = Math.round(total / 60);
-  return `${minutes} min`;
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
 function formatDistance(meters: number): string {
@@ -31,10 +34,17 @@ function formatDrift(seconds: number): string {
  * Journey facts, kept deliberately small. AURA_DESIGN.md rule 5: do not
  * overload the screen with telemetry.
  */
-export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props) {
+export function TelemetryPanel({
+  telemetry,
+  routeMonitoring,
+  etaSeconds,
+  distanceMeters,
+}: Props) {
   const rows: { label: string; value: string }[] = [];
 
-  if (etaSeconds != null && distanceMeters != null) {
+  // Without a route these arrive as zeroes, and "Off route 0 m" reads as a
+  // promise that someone is checking.
+  if (routeMonitoring && etaSeconds != null && distanceMeters != null) {
     rows.push({
       label: "Planned",
       value: `${formatDuration(etaSeconds)} · ${formatDistance(distanceMeters)}`,
@@ -42,10 +52,12 @@ export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props)
   }
 
   if (telemetry) {
-    rows.push({
-      label: "Off route",
-      value: formatDistance(telemetry.deviationMeters),
-    });
+    if (routeMonitoring) {
+      rows.push({
+        label: "Off route",
+        value: formatDistance(telemetry.deviationMeters),
+      });
+    }
     rows.push({
       label: "Stopped for",
       value:
@@ -53,7 +65,9 @@ export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props)
           ? formatDuration(telemetry.inactivitySeconds)
           : "moving",
     });
-    rows.push({ label: "Arrival", value: formatDrift(telemetry.etaDeltaSeconds) });
+    if (routeMonitoring) {
+      rows.push({ label: "Arrival", value: formatDrift(telemetry.etaDeltaSeconds) });
+    }
   }
 
   if (rows.length === 0) {
@@ -66,8 +80,15 @@ export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props)
 
   return (
     <View style={styles.container}>
-      {rows.map((row) => (
-        <View key={row.label} style={styles.row}>
+      {rows.map((row, index) => (
+        // One stop per fact: a label and its value read as separate items mean
+        // nothing on their own.
+        <View
+          key={row.label}
+          accessible
+          accessibilityLabel={`${row.label}: ${row.value}`}
+          style={[styles.row, index > 0 && styles.rowDivider]}
+        >
           <Text style={styles.label}>{row.label}</Text>
           <Text style={styles.value}>{row.value}</Text>
         </View>
@@ -90,6 +111,10 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
     paddingVertical: space.compact,
+  },
+  rowDivider: {
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
   },
   label: {
     color: colors.textSecondary,

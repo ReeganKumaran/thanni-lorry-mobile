@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -9,6 +9,7 @@ import {
 } from "react-native";
 
 import { ConnectionBadge } from "../components/ConnectionBadge";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { HoldButton } from "../components/HoldButton";
 import { CheckPathButton, JourneyCamera } from "../components/JourneyCamera";
 import {
@@ -35,7 +36,11 @@ import {
 } from "../constants/theme";
 import type { JourneyMonitor, Telemetry } from "../hooks/useJourneyMonitor";
 import { useCameraPerception } from "../hooks/useCameraPerception";
+import { useConfirmTap } from "../hooks/useConfirmTap";
+import { useReducedMotion } from "../hooks/useReducedMotion";
 import { useVoiceControl } from "../hooks/useVoiceControl";
+import { speakUrgent } from "../services/speech";
+import { findPlace } from "../types/api";
 
 type Props = {
   monitor: JourneyMonitor;
@@ -81,9 +86,11 @@ const MAP_MAX_HEIGHT = 220;
  *   4  the controls that call for help, pinned to the bottom edge
  *   5  the map, small, last
  *
- * Everything above the scroll region is pinned, because a safety screen where
+ * The status, any error and the footer are pinned, because a safety screen where
  * the important things need a scroll to reach is a safety screen that failed.
- * What scrolls is the reference material: saved places and raw telemetry.
+ * The part between them fits without scrolling on an ordinary phone and scrolls
+ * when it cannot: on a small screen, at a large font scale, or once "Details"
+ * brings in the reference material — saved places and raw telemetry.
  */
 export function JourneyScreen({ monitor }: Props) {
   const {
@@ -98,20 +105,26 @@ export function JourneyScreen({ monitor }: Props) {
     fix,
     online,
     queuedReadings,
-    respondingToCheck,
+    respondingWith,
     error,
     respond,
     stop,
     place,
     savePlace,
+    removePlace,
+    dismissError,
   } = monitor;
 
   const [pickingLabel, setPickingLabel] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
 
-  // Ending a journey stops safety monitoring, so it asks once — but as a second
-  // tap rather than a dialog, which would be its own thing to dismiss.
-  const [confirmEnd, setConfirmEnd] = useState(false);
+  const reducedMotion = useReducedMotion();
+  const bodyRef = useRef<ScrollView>(null);
+  const detailsTopRef = useRef(0);
+
+  // Ending a journey stops safety monitoring, so it asks once.
+  const confirm = useConfirmTap();
+  const confirmEnd = confirm.armed === "end";
 
   // Volume down five times quickly raises the same SOS, silently. The
   // on-screen hold sounds an alarm on purpose; this is the path for when being
@@ -120,13 +133,20 @@ export function JourneyScreen({ monitor }: Props) {
     return subscribeToPanicKeys(() => respond("HELP", { silent: true }));
   }, [respond]);
 
+  // Details open below the fold on most phones. Bring them into view, or the
+  // tap looks as though it did nothing.
   useEffect(() => {
-    if (!confirmEnd) return;
-    // Long enough for a screen reader to announce the confirm prompt and the
-    // traveller to act on it, short enough that a stray tap does not linger.
-    const timer = setTimeout(() => setConfirmEnd(false), 6000);
+    if (!showDetails) return;
+    const timer = setTimeout(
+      () =>
+        bodyRef.current?.scrollTo({
+          y: detailsTopRef.current,
+          animated: !reducedMotion,
+        }),
+      50,
+    );
     return () => clearTimeout(timer);
-  }, [confirmEnd]);
+  }, [showDetails, reducedMotion]);
 
   const destination = journey?.destination.name ?? null;
 
@@ -143,16 +163,25 @@ export function JourneyScreen({ monitor }: Props) {
   const describeLocation = () => {
     if (place.current) return `You're at ${place.current}.`;
     const destinationName = destination ?? "your destination";
-    if (!telemetry) return `You're on your way to ${destinationName}.`;
-    if (routeMonitoring && telemetry.deviationMeters >= 50) {
+    // Without a planned route there is nothing to be "on".
+    if (!telemetry || !routeMonitoring) return `You're on your way to ${destinationName}.`;
+    if (telemetry.deviationMeters >= 50) {
       return `You're about ${Math.round(telemetry.deviationMeters)} metres off your route to ${destinationName}.`;
     }
-    return `You're on route to ${destinationName}.`;
+    // "How far?" is understood as this question too, so say how far.
+    return `You're on route to ${destinationName}, with about ${speakDistance(telemetry.remainingMeters)} to go.`;
   };
 
-  // The camera is the last leg of the perception chain: frames go to the edge
-  // node, the node's events reach the console over SSE, and what it finds on
-  // the ground is spoken here. Speed and safety state are passed through as
+  const endJourney = () => {
+    void stop();
+    // Over anything still being said: it is about a journey that is finished,
+    // and not hearing this leaves the traveller believing they are watched.
+    speakUrgent("Journey ended. AURA has stopped monitoring.");
+  };
+
+  // The camera is the last leg of the perception chain: frames go to the
+  // backend's detectors, their events reach the console over SSE, and what they
+  // find on the ground is spoken here. Speed and safety state are passed through as
   // readings — the node decides the sampling rate and what the hazard is.
   // Declared before the voice control, which needs its scan.
   const perception = useCameraPerception({
@@ -172,17 +201,14 @@ export function JourneyScreen({ monitor }: Props) {
     onScan: perception.scanNow,
   });
 
-  const mapLatitude = lastReading?.latitude ?? journey?.origin.latitude ?? 13.0827;
-  const mapLongitude = lastReading?.longitude ?? journey?.origin.longitude ?? 80.2707;
-
   return (
     <View style={styles.screen}>
       {/* Everything except the footer, in one region that can shrink and clips
           its own overflow. The footer is then guaranteed by construction rather
           than by arithmetic: no headline, badge, inset or font scale above it
           has anywhere to push it to. Inside here the order is the priority
-          order, and the map — the last thing in it — is what gives up room and,
-          in the worst case, what gets clipped. Never the SOS. */}
+          order: the map — the last thing in it — gives up room first, and after
+          that the reading part scrolls. Never the SOS. */}
       <View style={styles.region}>
         <SafetyStatusBanner
           state={safetyState}
@@ -195,14 +221,9 @@ export function JourneyScreen({ monitor }: Props) {
                 confirmEnd ? "Tap again to end the journey" : "End journey"
               }
               accessibilityHint="Stops sharing your location with AURA."
-              onPress={() => {
-                if (confirmEnd) {
-                  setConfirmEnd(false);
-                  void stop();
-                } else {
-                  setConfirmEnd(true);
-                }
-              }}
+              onPress={() =>
+                confirm.tap("end", "Tap again to end the journey.", endJourney)
+              }
               style={({ pressed }) => [
                 styles.endButton,
                 confirmEnd && styles.endButtonConfirm,
@@ -216,7 +237,18 @@ export function JourneyScreen({ monitor }: Props) {
           }
         />
 
-        <View style={styles.body}>
+        {/* Pinned, not scrolled: an error the traveller has to scroll to find
+            is an error they will not find. */}
+        {error ? (
+          <ErrorNotice error={error} onDismiss={dismissError} style={styles.error} />
+        ) : null}
+
+        <ScrollView
+          ref={bodyRef}
+          style={styles.body}
+          contentContainerStyle={styles.bodyContent}
+          keyboardShouldPersistTaps="handled"
+        >
           {/* Full width rather than squeezed in beside the status: "Offline · 14
               updates held" is the longest line on the screen and the one a
               traveller most needs to read in one go. */}
@@ -247,15 +279,11 @@ export function JourneyScreen({ monitor }: Props) {
 
           {/* What to do next — or, with no route, what AURA is watching for
               instead. Spoken too, but never only spoken. */}
-          <NavigationBanner instruction={navigation} routeMonitoring={routeMonitoring} />
-
-          {/* Pinned, not scrolled: an error the traveller has to scroll to find
-              is an error they will not find. */}
-          {error ? (
-            <View accessibilityRole="alert" style={styles.error}>
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
-          ) : null}
+          <NavigationBanner
+            instruction={navigation}
+            routeMonitoring={routeMonitoring}
+            planningNote={journey?.planning_note}
+          />
 
           {/* Priority 3 and 4, kept together: what the camera can see, and the
               button that asks it to look now. Grouped by a tighter gap rather
@@ -266,12 +294,13 @@ export function JourneyScreen({ monitor }: Props) {
             <CheckPathButton perception={perception} />
           </View>
 
-          {/* The only part that scrolls, and the least important part of the
-              screen: a summary line, and reference material behind it. */}
-          <ScrollView
-            style={styles.scroll}
-            contentContainerStyle={styles.scrollContent}
-            keyboardShouldPersistTaps="handled"
+          {/* The least important part of the screen: a summary line, and
+              reference material behind it. */}
+          <View
+            onLayout={(event) => {
+              detailsTopRef.current = event.nativeEvent.layout.y;
+            }}
+            style={styles.details}
           >
             <Pressable
               accessibilityRole="button"
@@ -293,12 +322,12 @@ export function JourneyScreen({ monitor }: Props) {
               <Text style={styles.detailsChevron}>{showDetails ? "Hide" : "Details"}</Text>
             </Pressable>
 
-            {/* Inline rather than in a ScrollView of its own. Nesting a second
+            {/* Inline, in the one scroll this screen has. Nesting a second
                 vertical scroll here meant a drag near the place editor moved one
                 list or the other depending on a few pixels, which is a poor
                 target for anyone, and an impossible one for someone who cannot
                 see which list they caught. The map shrinks to make the room
-                instead. */}
+                first. */}
             {showDetails ? (
               <>
                 {/* Actionable first; telemetry is reference material. */}
@@ -309,9 +338,11 @@ export function JourneyScreen({ monitor }: Props) {
                     void savePlace(label, undefined, radiusMeters)
                   }
                   onPickOnMap={(label) => setPickingLabel(label)}
+                  onRemove={(saved) => void removePlace(saved)}
                 />
                 <TelemetryPanel
                   telemetry={telemetry}
+                  routeMonitoring={routeMonitoring}
                   etaSeconds={journey?.route.eta_seconds ?? null}
                   distanceMeters={journey?.route.distance_meters ?? null}
                 />
@@ -321,8 +352,8 @@ export function JourneyScreen({ monitor }: Props) {
             {isPanicGestureSupported ? (
               <Text style={styles.panicHint}>{PANIC_GESTURE_HINT}</Text>
             ) : null}
-          </ScrollView>
-        </View>
+          </View>
+        </ScrollView>
 
         {/* Priority 5. Last, and a quarter of the screen rather than nearly
             half. It is also the one thing above the footer that flexes, so a
@@ -359,7 +390,7 @@ export function JourneyScreen({ monitor }: Props) {
         <HoldButton
           label="I need help"
           holdingLabel="Keep holding"
-          busy={respondingToCheck}
+          busy={respondingWith === "HELP"}
           onActivate={() => respond("HELP")}
           accessibilityHint="Notifies your trusted contact."
         />
@@ -368,9 +399,9 @@ export function JourneyScreen({ monitor }: Props) {
       <PlacePickerModal
         visible={pickingLabel !== null}
         label={pickingLabel ?? ""}
-        initialLatitude={mapLatitude}
-        initialLongitude={mapLongitude}
-        busy={place.saving}
+        current={pickingLabel ? findPlace(place.saved, pickingLabel) : null}
+        position={lastReading ?? journey?.origin ?? null}
+        busy={place.busyLabel !== null}
         onCancel={() => setPickingLabel(null)}
         onConfirm={(latitude, longitude, radiusMeters) => {
           const label = pickingLabel;
@@ -400,6 +431,13 @@ function summarise(telemetry: Telemetry | null, routeMonitoring: boolean): strin
     return `Stopped for ${minutes} minute${minutes === 1 ? "" : "s"}`;
   }
   return routeMonitoring ? "On your way" : "Watching for long stops";
+}
+
+/** Rounded for the ear, and in words: "1.2 km" is read out as letters. */
+function speakDistance(meters: number): string {
+  const rounded = Math.round(meters / 10) * 10;
+  if (rounded < 1000) return `${rounded} metres`;
+  return `${(meters / 1000).toFixed(1)} kilometres`;
 }
 
 const styles = StyleSheet.create({
@@ -453,14 +491,18 @@ const styles = StyleSheet.create({
    * it rather than each card inventing its own.
    */
   body: {
-    // Grows into spare room, never shrinks. `flex: 1` would give it a zero
-    // basis, and then a tall stack of rows — a 200% font scale, a wrapped
-    // hazard sentence — would overflow this box and paint over the map instead
-    // of pushing it. Refusing to shrink makes the map the one thing that gives
-    // way, which is the whole point of putting it last.
+    // Grows into spare room, and starts from the height of its content rather
+    // than from zero, so a tall stack of rows — a 200% font scale, a wrapped
+    // hazard sentence — pushes the map instead of painting over it. The map
+    // shrinks first (see `mapSlot`). Only once it is down to its minimum does
+    // this give way too, and then it scrolls: refusing to shrink as well left
+    // the saved places clipped behind the footer with no way to reach them.
     flexGrow: 1,
-    flexShrink: 0,
+    flexShrink: 1,
+  },
+  bodyContent: {
     gap: space.compact,
+    paddingBottom: space.compact,
     paddingHorizontal: space.default,
     paddingTop: space.compact,
   },
@@ -468,16 +510,8 @@ const styles = StyleSheet.create({
   perception: {
     gap: space.tight,
   },
-  scroll: {
-    flexGrow: 1,
-    flexShrink: 1,
-    // Never squeezed to nothing: at a large font scale the summary row is the
-    // way into saved places and telemetry, and it has to stay touchable.
-    minHeight: touchTarget.min,
-  },
-  scrollContent: {
+  details: {
     gap: space.compact,
-    paddingBottom: space.compact,
   },
   /**
    * Ruled off from the reading part of the screen above it and the controls
@@ -490,8 +524,9 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
     borderTopWidth: 1,
     // The one thing above the footer that gives up room when something above it
-    // needs more. It is the least costly thing on this screen to lose.
-    flexShrink: 1,
+    // needs more. It is the least costly thing on this screen to lose, so it
+    // shrinks all the way to its minimum before the body gives up a pixel.
+    flexShrink: 1000,
     minHeight: MAP_MIN_HEIGHT,
   },
   /**
@@ -538,15 +573,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.medium,
   },
   error: {
-    backgroundColor: colors.surface,
-    borderColor: colors.statusRisk,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    padding: space.compact,
-  },
-  errorText: {
-    color: colors.statusRisk,
-    fontSize: fontSize.meta,
-    lineHeight: 19,
+    marginHorizontal: space.default,
+    marginTop: space.compact,
   },
 });

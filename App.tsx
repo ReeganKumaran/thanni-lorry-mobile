@@ -20,6 +20,7 @@ export default function App() {
       ) : (
         <HomeScreen
           starting={monitor.phase === "starting"}
+          startingStep={monitor.startingStep}
           error={monitor.error}
           onStart={(destination) => void monitor.start(destination)}
           onDismissError={monitor.dismissError}
@@ -27,13 +28,16 @@ export default function App() {
           savePlace={(label, coords, radiusMeters) =>
             void monitor.savePlace(label, coords, radiusMeters)
           }
+          removePlace={(place) => void monitor.removePlace(place)}
+          refreshPlaces={monitor.refreshPlaces}
         />
       )}
 
       <SafetyCheckModal
         visible={onJourney && monitor.safetyState === "CHECKING"}
         check={monitor.pendingCheck}
-        busy={monitor.respondingToCheck}
+        respondingWith={monitor.respondingWith}
+        error={monitor.error}
         onRespond={(response) => void monitor.respond(response)}
       />
     </SafeAreaView>

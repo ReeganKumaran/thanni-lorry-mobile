@@ -1,14 +1,56 @@
-import { useEffect, useState } from "react";
-import { StyleSheet, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AccessibilityInfo, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { AccessibleButton } from "./AccessibleButton";
-import { colors, fontSize, fontWeight, radius, space, touchTarget } from "../constants/theme";
+import { Notice } from "./Notice";
+import { TextField } from "./TextField";
+import { colors, fontSize, fontWeight, radius, space } from "../constants/theme";
+import { useConfirmTap } from "../hooks/useConfirmTap";
 import {
+  ApiError,
   deleteTrustedContact,
   getTrustedContactStatus,
   saveTrustedContact,
 } from "../services/api";
 import type { TrustedContactStatus } from "../services/api";
+
+type Props = {
+  /** Whether the backend is answering, or null while that is being checked. */
+  reachable: boolean | null;
+};
+
+type Loaded =
+  | { state: "loading" }
+  | { state: "unknown" }
+  | { state: "known"; status: TrustedContactStatus };
+
+/** One sentence, used for both the screen and the screen reader. */
+function contactWarning(usingFallback: boolean): string {
+  return usingFallback
+    ? "AURA would call a number set on the server, not one you chose. Add your own so the right person is reached."
+    : "AURA has nobody to call. If you ask for help, an alert is raised but no one is phoned.";
+}
+
+/**
+ * Why a change did not go through.
+ *
+ * Only a refusal is about the number. Blaming it for a dropped connection sent
+ * the traveller back to retype a number that was right the first time.
+ */
+function describeFailure(err: unknown, action: "save" | "remove"): string {
+  const status = err instanceof ApiError ? err.status : 0;
+  if (status === 0) {
+    return action === "save"
+      ? "Couldn't reach AURA, so this contact isn't saved yet. Try again."
+      : "Couldn't reach AURA, so this contact hasn't been removed. Try again.";
+  }
+  if (action === "save" && (status === 400 || status === 422)) {
+    return "That number was not accepted. Use the country code, like +91 98765 43210.";
+  }
+  return action === "save"
+    ? "AURA couldn't save this contact. Try again."
+    : "AURA couldn't remove this contact. Try again.";
+}
 
 /**
  * Who AURA calls when it escalates.
@@ -20,83 +62,125 @@ import type { TrustedContactStatus } from "../services/api";
  *
  * The panel always states the current situation in words rather than only
  * showing a filled or empty field, because "AURA has nobody to call" has to be
- * learnable before a journey, not after a failed escalation.
+ * learnable before a journey, not after a failed escalation. "I couldn't check"
+ * is its own answer: reporting that as "nobody" told someone with a contact
+ * saved that they had none.
  */
-/** One sentence, used for both the screen and the screen reader. */
-function contactWarning(usingFallback: boolean): string {
-  return usingFallback
-    ? "AURA would call a number set on the server, not one you chose. Add your own so the right person is reached."
-    : "AURA has nobody to call. If you ask for help, an alert is raised but no one is phoned.";
-}
-
-export function EmergencyContactPanel() {
-  const [status, setStatus] = useState<TrustedContactStatus | null>(null);
+export function EmergencyContactPanel({ reachable }: Props) {
+  const [loaded, setLoaded] = useState<Loaded>({ state: "loading" });
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"save" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const phoneRef = useRef<TextInput>(null);
+  const requestRef = useRef(0);
+  const confirm = useConfirmTap();
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
+    requestRef.current += 1;
+    const request = requestRef.current;
+    let next: Loaded;
     try {
-      setStatus(await getTrustedContactStatus());
+      next = { state: "known", status: await getTrustedContactStatus() };
     } catch {
-      // Offline is not an error worth shouting about here; the banner elsewhere
+      // Not an error worth shouting about here; the connection line below
       // already says the backend is unreachable.
-      setStatus(null);
+      next = { state: "unknown" };
     }
-  }
-
-  useEffect(() => {
-    void refresh();
+    // An answer from before the last save must not undo it on screen.
+    if (requestRef.current === request) setLoaded(next);
   }, []);
 
-  async function save() {
+  useEffect(() => {
+    if (reachable === null) return;
+    if (reachable) void refresh();
+    else setLoaded({ state: "unknown" });
+  }, [refresh, reachable]);
+
+  function fail(line: string) {
+    setError(line);
+    AccessibilityInfo.announceForAccessibility(line);
+  }
+
+  function succeed(line: string) {
+    setOutcome(line);
+    AccessibilityInfo.announceForAccessibility(line);
+  }
+
+  function edit(next: { name?: string; phone?: string }) {
+    if (next.name !== undefined) setName(next.name);
+    if (next.phone !== undefined) setPhone(next.phone);
     setError(null);
+    setOutcome(null);
+  }
+
+  async function save() {
+    if (busy) return;
+    setError(null);
+    setOutcome(null);
     if (!name.trim()) {
-      setError("Give them a name, so AURA can say who it called.");
+      fail("Give them a name, so AURA can say who it called.");
       return;
     }
-    setBusy(true);
+    if (!phone.trim()) {
+      fail("Add their phone number, with the country code.");
+      return;
+    }
+    setBusy("save");
     try {
       await saveTrustedContact(name.trim(), phone.trim());
+      succeed(`AURA will call ${name.trim()} if you need help.`);
       setEditing(false);
+      setName("");
       setPhone("");
       await refresh();
-    } catch (e) {
-      // The server is the authority on what a valid number is; show what it said.
-      setError(
-        e instanceof Error && e.message
-          ? "That number was not accepted. Use the country code, like +91 98765 43210."
-          : "Could not save. Check the backend connection.",
-      );
+    } catch (err) {
+      // The server is the authority on what a valid number is.
+      fail(describeFailure(err, "save"));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
   async function remove() {
-    setBusy(true);
+    if (busy) return;
+    setBusy("remove");
+    setError(null);
+    setOutcome(null);
     try {
       await deleteTrustedContact();
+      succeed("Contact removed.");
       await refresh();
-    } catch {
-      setError("Could not remove the contact.");
+    } catch (err) {
+      fail(describeFailure(err, "remove"));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
+  const status = loaded.state === "known" ? loaded.status : null;
   const hasContact = status?.configured === true && status.source === "traveller";
   const usingFallback = status?.configured === true && status.source === "environment";
+  const confirmingRemove = confirm.armed === "remove";
 
   return (
-    <View style={styles.card} accessibilityLabel="Emergency contact">
-      <Text style={styles.title}>Who should AURA call?</Text>
+    <View style={styles.card}>
+      <Text accessibilityRole="header" style={styles.title}>
+        Who should AURA call?
+      </Text>
 
-      {hasContact ? (
+      {loaded.state === "loading" ? (
+        <Text style={styles.quiet}>Checking who AURA would call…</Text>
+      ) : loaded.state === "unknown" ? (
+        <Text style={styles.quiet}>
+          AURA can&apos;t be reached, so it can&apos;t say who it would call. This
+          fills in once it&apos;s connected.
+        </Text>
+      ) : hasContact ? (
         <Text style={styles.summary}>
-          {status?.name} · {status?.phone_redacted}
+          {[status?.name, status?.phone_redacted].filter(Boolean).join(" · ")}
         </Text>
       ) : (
         /* The marker carries the warning, not the colour: statusAttention is
@@ -113,23 +197,31 @@ export function EmergencyContactPanel() {
         </View>
       )}
 
-      {editing || !hasContact ? (
+      {outcome ? <Text style={styles.hint}>{outcome}</Text> : null}
+      {error ? <Notice message={error} onDismiss={() => setError(null)} /> : null}
+
+      {loaded.state !== "known" ? null : editing || !hasContact ? (
         <View style={styles.form}>
-          <TextInput
+          <TextField
             style={styles.input}
             value={name}
-            onChangeText={setName}
+            onChangeText={(next) => edit({ name: next })}
+            onSubmitEditing={() => phoneRef.current?.focus()}
+            blurOnSubmit={false}
+            editable={busy === null}
             placeholder="Their name"
-            placeholderTextColor={colors.textSecondary}
             accessibilityLabel="Contact name"
             autoCapitalize="words"
+            returnKeyType="next"
           />
-          <TextInput
+          <TextField
+            ref={phoneRef}
             style={styles.input}
             value={phone}
-            onChangeText={setPhone}
+            onChangeText={(next) => edit({ phone: next })}
+            onSubmitEditing={() => void save()}
+            editable={busy === null}
             placeholder="+91 98765 43210"
-            placeholderTextColor={colors.textSecondary}
             keyboardType="phone-pad"
             accessibilityLabel="Contact phone number, with country code"
             accessibilityHint="Start with a plus and the country code"
@@ -137,21 +229,17 @@ export function EmergencyContactPanel() {
           <Text style={styles.hint}>
             Include the country code. AURA never shows the full number again.
           </Text>
-          {error ? (
-            <Text style={styles.error} accessibilityLiveRegion="polite">
-              {error}
-            </Text>
-          ) : null}
           <AccessibleButton
             label={hasContact ? "Save new contact" : "Save contact"}
-            onPress={save}
-            busy={busy}
-            disabled={busy}
+            onPress={() => void save()}
+            busy={busy === "save"}
+            busyLabel="Saving…"
           />
           {hasContact ? (
             <AccessibleButton
               label="Cancel"
               variant="secondary"
+              disabled={busy !== null}
               onPress={() => {
                 setEditing(false);
                 setError(null);
@@ -164,17 +252,24 @@ export function EmergencyContactPanel() {
           <AccessibleButton
             label="Change contact"
             variant="secondary"
+            disabled={busy !== null}
             onPress={() => {
               setEditing(true);
-              setName(status?.name ?? "");
-              setPhone("");
+              edit({ name: status?.name ?? "", phone: "" });
             }}
           />
           <AccessibleButton
-            label="Remove contact"
+            label={confirmingRemove ? "Tap again to remove" : "Remove contact"}
             variant="secondary"
-            onPress={remove}
-            disabled={busy}
+            onPress={() =>
+              confirm.tap(
+                "remove",
+                "Tap again to remove. AURA will have nobody to call.",
+                () => void remove(),
+              )
+            }
+            busy={busy === "remove"}
+            busyLabel="Removing…"
             accessibilityHint="AURA will have nobody to call"
           />
         </View>
@@ -188,7 +283,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.lg,
+    borderRadius: radius.md,
     padding: space.default,
     gap: space.tight,
   },
@@ -200,6 +295,11 @@ const styles = StyleSheet.create({
   summary: {
     fontSize: fontSize.body,
     color: colors.text,
+  },
+  quiet: {
+    fontSize: fontSize.body,
+    color: colors.textSecondary,
+    lineHeight: 22,
   },
   warningRow: {
     flexDirection: "row",
@@ -221,21 +321,11 @@ const styles = StyleSheet.create({
     marginTop: space.tight,
   },
   input: {
-    minHeight: touchTarget.comfortable,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.md,
-    paddingHorizontal: space.compact,
-    fontSize: fontSize.body,
-    color: colors.text,
     backgroundColor: colors.background,
   },
   hint: {
     fontSize: fontSize.meta,
     color: colors.textSecondary,
-  },
-  error: {
-    fontSize: fontSize.meta,
-    color: colors.statusRisk,
+    lineHeight: 19,
   },
 });

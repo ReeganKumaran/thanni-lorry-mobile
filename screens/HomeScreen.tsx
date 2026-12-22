@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
 
 import { AccessibleButton } from "../components/AccessibleButton";
 import { EmergencyContactPanel } from "../components/EmergencyContactPanel";
+import { ErrorNotice } from "../components/ErrorNotice";
+import { TextField } from "../components/TextField";
 import { TravellerNamePanel } from "../components/TravellerNamePanel";
 import { PlacePanel } from "../components/PlacePanel";
 import { PlacePickerModal } from "../components/PlacePickerModal";
@@ -19,13 +21,22 @@ import { VoiceButton } from "../components/VoiceButton";
 import { colors, fontSize, fontWeight, radius, space, touchTarget } from "../constants/theme";
 import { checkHealth } from "../services/api";
 import { checkEdgeHealth } from "../services/perception";
-import { getApiOrigin, getEdgeOrigin, setApiOrigin } from "../services/config";
-import type { PlaceState } from "../hooks/useJourneyMonitor";
+import {
+  getApiOrigin,
+  hasApiOriginOverride,
+  isValidHost,
+  setApiOrigin,
+} from "../services/config";
+import type { MonitorError, PlaceState } from "../hooks/useJourneyMonitor";
 import { useVoiceControl } from "../hooks/useVoiceControl";
+import { findPlace } from "../types/api";
+import type { KnownPlace } from "../types/api";
 
 type Props = {
   starting: boolean;
-  error: string | null;
+  /** What starting is waiting on, so the button can say so. */
+  startingStep: string | null;
+  error: MonitorError | null;
   onStart: (destination: string) => void;
   onDismissError: () => void;
   place: PlaceState;
@@ -34,6 +45,9 @@ type Props = {
     coords?: { latitude: number; longitude: number },
     radiusMeters?: number,
   ) => void;
+  removePlace: (place: KnownPlace) => void;
+  /** Has to be stable: the connection check depends on it. */
+  refreshPlaces: () => Promise<void>;
 };
 
 /** Fallbacks until the traveller has saved any places of their own. */
@@ -43,13 +57,17 @@ type BackendState = "unknown" | "checking" | "reachable" | "unreachable";
 
 export function HomeScreen({
   starting,
+  startingStep,
   error,
   onStart,
   onDismissError,
   place,
   savePlace,
+  removePlace,
+  refreshPlaces,
 }: Props) {
   const [pickingLabel, setPickingLabel] = useState<string | null>(null);
+  const scrollRef = useRef<ScrollView>(null);
 
   // Saying where you are going is the whole flow for someone who cannot type.
   const voice = useVoiceControl({
@@ -65,29 +83,69 @@ export function HomeScreen({
   const [destination, setDestination] = useState("");
   const [showBackend, setShowBackend] = useState(false);
   const [host, setHost] = useState(getApiOrigin());
+  const [hostError, setHostError] = useState<string | null>(null);
   const [backendState, setBackendState] = useState<BackendState>("unknown");
   const [edgeState, setEdgeState] = useState<BackendState>("unknown");
 
+  /** Kept through a retry, so the button does not vanish from under a finger. */
+  const [troubled, setTroubled] = useState(false);
+  const probeRef = useRef(0);
+  // Set when places could not have loaded, so the next good answer fetches them.
+  const missedPlacesRef = useRef(false);
+
   const probe = useCallback(async () => {
+    probeRef.current += 1;
+    const attempt = probeRef.current;
     setBackendState("checking");
     setEdgeState("checking");
-    // Both, before a journey starts. The edge node used to be discovered only
+    // Both, before a journey starts. The detectors used to be found missing only
     // when a frame failed mid-walk, which is the worst moment to learn the
     // host is wrong — and the traveller this is built for cannot see the
     // camera strip go quiet.
     const [api, edge] = await Promise.all([checkHealth(), checkEdgeHealth()]);
+    // A slow answer from the host that was just replaced says nothing about
+    // the one in use now.
+    if (probeRef.current !== attempt) return;
     setBackendState(api ? "reachable" : "unreachable");
     setEdgeState(edge ? "reachable" : "unreachable");
-  }, []);
+    setTroubled(!api || !edge);
+    if (!api) {
+      missedPlacesRef.current = true;
+    } else if (missedPlacesRef.current) {
+      missedPlacesRef.current = false;
+      void refreshPlaces();
+    }
+  }, [refreshPlaces]);
 
   useEffect(() => {
     void probe();
   }, [probe]);
 
-  const applyHost = () => {
-    setHost(setApiOrigin(host));
-    onDismissError();
+  // An error lands beside the start button, which may be scrolled away, and it
+  // is often the connection — so look again rather than leave a stale "connected".
+  useEffect(() => {
+    if (!error) return;
+    scrollRef.current?.scrollTo({ y: 0, animated: true });
     void probe();
+  }, [error, probe]);
+
+  const connectTo = (next: string | null) => {
+    setHost(setApiOrigin(next));
+    setHostError(null);
+    onDismissError();
+    // Another backend keeps its own list of places.
+    missedPlacesRef.current = true;
+    void probe();
+  };
+
+  const applyHost = () => {
+    if (!isValidHost(host)) {
+      const line = "That isn't an address. Use one like 192.168.1.10:8200.";
+      setHostError(line);
+      AccessibilityInfo.announceForAccessibility(line);
+      return;
+    }
+    connectTo(host);
   };
 
   const connection = summariseConnection(backendState, edgeState);
@@ -99,6 +157,7 @@ export function HomeScreen({
       style={styles.flex}
     >
       <ScrollView
+        ref={scrollRef}
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
       >
@@ -116,11 +175,12 @@ export function HomeScreen({
             that is not that now sits below its own heading, so the screen reads
             as three decisions rather than eight stacked cards. */}
         <View style={styles.task}>
-          <TextInput
+          <TextField
+            size="large"
             accessibilityLabel="Destination"
             accessibilityHint="Type where you are travelling to."
             placeholder="Railway Station"
-            placeholderTextColor={colors.textSecondary}
+            editable={!starting}
             value={destination}
             onChangeText={(next) => {
               setDestination(next);
@@ -128,19 +188,23 @@ export function HomeScreen({
             }}
             onSubmitEditing={() => onStart(destination)}
             returnKeyType="go"
-            style={styles.input}
           />
 
           <View style={styles.quickRow}>
             {quickDestinations.map((preset) => {
-              const selected = destination.trim() === preset;
+              const selected =
+                destination.trim().toLowerCase() === preset.toLowerCase();
               return (
                 <Pressable
                   key={preset}
                   accessibilityRole="button"
                   accessibilityLabel={preset}
-                  accessibilityState={{ selected }}
-                  onPress={() => setDestination(preset)}
+                  accessibilityState={{ selected, disabled: starting }}
+                  disabled={starting}
+                  onPress={() => {
+                    setDestination(preset);
+                    if (error) onDismissError();
+                  }}
                   style={({ pressed }) => [
                     styles.quickChip,
                     selected && styles.quickChipSelected,
@@ -156,20 +220,19 @@ export function HomeScreen({
           </View>
 
           {error ? (
-            <View accessibilityRole="alert" style={styles.error}>
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
+            <ErrorNotice error={error} onDismiss={onDismissError} />
           ) : null}
 
           <AccessibleButton
             label="Start monitored journey"
             onPress={() => onStart(destination)}
             busy={starting}
+            busyLabel={startingStep ?? "Starting…"}
             disabled={!ready}
             accessibilityHint="Begins sharing your location with AURA."
           />
 
-          {!ready ? (
+          {!ready && !starting ? (
             <Text style={styles.startHint}>
               Type where you&apos;re going, or tap one above.
             </Text>
@@ -187,21 +250,21 @@ export function HomeScreen({
             Before you go
           </Text>
           <TravellerNamePanel />
-          <EmergencyContactPanel />
+          <EmergencyContactPanel reachable={isReachable(backendState)} />
           <PlacePanel
             place={place}
             canSave
             onSave={(label, radiusMeters) => savePlace(label, undefined, radiusMeters)}
             onPickOnMap={(label) => setPickingLabel(label)}
+            onRemove={removePlace}
           />
         </View>
 
         <PlacePickerModal
           visible={pickingLabel !== null}
           label={pickingLabel ?? ""}
-          initialLatitude={13.0827}
-          initialLongitude={80.2707}
-          busy={place.saving}
+          current={pickingLabel ? findPlace(place.saved, pickingLabel) : null}
+          busy={place.busyLabel !== null}
           onCancel={() => setPickingLabel(null)}
           onConfirm={(latitude, longitude, radiusMeters) => {
             const label = pickingLabel;
@@ -237,6 +300,17 @@ export function HomeScreen({
             <Text style={styles.rowAction}>{showBackend ? "Hide" : "Change"}</Text>
           </Pressable>
 
+          {troubled ? (
+            <AccessibleButton
+              label="Check again"
+              variant="secondary"
+              onPress={() => void probe()}
+              busy={backendState === "checking"}
+              busyLabel="Checking…"
+              accessibilityHint="Tries to reach AURA again."
+            />
+          ) : null}
+
           {showBackend ? (
             <View style={styles.backendForm}>
               <View style={styles.hostRow}>
@@ -245,44 +319,57 @@ export function HomeScreen({
                   {getApiOrigin()}
                 </Text>
               </View>
-              <View style={styles.hostRow}>
-                <Text style={styles.hostName}>Hazard camera</Text>
-                <Text style={styles.hostOrigin} numberOfLines={1}>
-                  {getEdgeOrigin()}
-                </Text>
-              </View>
 
               <Text style={styles.backendHint}>
                 Over USB, leave this as localhost and run{" "}
                 <Text style={styles.backendCode}>adb reverse</Text>. Over Wi-Fi the
                 phone cannot see the laptop&apos;s localhost, so enter its LAN
-                address. The camera&apos;s hazard node follows the same host on its
-                own port.
+                address. The camera&apos;s hazard checks use the same address.
               </Text>
-              <TextInput
+              <TextField
                 accessibilityLabel="Backend host"
                 autoCapitalize="none"
                 autoCorrect={false}
                 keyboardType="url"
                 placeholder="192.168.1.10:8200"
-                placeholderTextColor={colors.textSecondary}
                 value={host}
-                onChangeText={setHost}
+                onChangeText={(next) => {
+                  setHost(next);
+                  setHostError(null);
+                }}
                 onSubmitEditing={applyHost}
-                style={styles.input}
               />
+              {hostError ? (
+                <Text accessibilityRole="alert" style={styles.hostError}>
+                  {hostError}
+                </Text>
+              ) : null}
               <AccessibleButton
                 label="Use this host"
                 variant="secondary"
                 onPress={applyHost}
                 busy={backendState === "checking"}
+                busyLabel="Checking…"
               />
+              {hasApiOriginOverride() ? (
+                <AccessibleButton
+                  label="Find it automatically"
+                  variant="secondary"
+                  onPress={() => connectTo(null)}
+                  accessibilityHint="Forgets this host and uses the default one."
+                />
+              ) : null}
             </View>
           ) : null}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
   );
+}
+
+function isReachable(state: BackendState): boolean | null {
+  if (state === "reachable") return true;
+  return state === "unreachable" ? false : null;
 }
 
 /**
@@ -367,17 +454,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     textTransform: "uppercase",
   },
-  input: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    color: colors.text,
-    fontSize: fontSize.section,
-    minHeight: touchTarget.comfortable,
-    paddingHorizontal: space.default,
-    paddingVertical: space.compact,
-  },
   quickRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -412,18 +488,6 @@ const styles = StyleSheet.create({
     fontSize: fontSize.meta,
     marginTop: -space.tight,
     textAlign: "center",
-  },
-  error: {
-    backgroundColor: colors.surface,
-    borderColor: colors.statusRisk,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    padding: space.default,
-  },
-  errorText: {
-    color: colors.statusRisk,
-    fontSize: fontSize.body,
-    lineHeight: 22,
   },
   connectionRow: {
     alignItems: "center",
@@ -468,6 +532,11 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     flex: 1,
     fontSize: fontSize.meta,
+  },
+  hostError: {
+    color: colors.statusRisk,
+    fontSize: fontSize.meta,
+    lineHeight: 19,
   },
   backendHint: {
     color: colors.textSecondary,

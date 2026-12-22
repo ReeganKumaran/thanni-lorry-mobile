@@ -106,8 +106,11 @@ export function JourneyStats({ fix, accuracyMeters }: Props) {
     return () => clearInterval(timer);
   }, []);
 
-  const elapsed = fix.startedAt ? Math.floor((now - fix.startedAt) / 1000) : 0;
-  const sinceFix = fix.lastFixAt ? Math.floor((now - fix.lastFixAt) / 1000) : null;
+  // `now` ticks once a second, so a fix can be newer than it. Clamped, or the
+  // clock briefly reads "-1:-1".
+  const secondsSince = (then: number) => Math.max(0, Math.floor((now - then) / 1000));
+  const elapsed = fix.startedAt ? secondsSince(fix.startedAt) : 0;
+  const sinceFix = fix.lastFixAt ? secondsSince(fix.lastFixAt) : null;
   const stale = sinceFix !== null && sinceFix > STALE_AFTER_SECONDS;
   const status = describeFix(sinceFix, stale);
 
@@ -148,7 +151,8 @@ export function JourneyStats({ fix, accuracyMeters }: Props) {
         accessibilityLabel={[
           status.spoken,
           status.detail,
-          `${fix.count} location updates sent.`,
+          // "Recorded", not "sent": the count also climbs while offline.
+          `${fix.count} location update${fix.count === 1 ? "" : "s"} recorded.`,
         ]
           .filter((part): part is string => part !== null)
           .join(". ")}

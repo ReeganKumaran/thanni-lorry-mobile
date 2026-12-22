@@ -99,6 +99,11 @@ export function HoldButton({
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
   const [elapsed, setElapsed] = useState(0);
   const [holding, setHolding] = useState(false);
+  // The truth about the hold, readable the instant it changes. The finger lifts
+  // after the SOS has fired, and a release handler still holding the previous
+  // render's state announced "Cancelled. No one was called." over a real call
+  // for help.
+  const holdingRef = useRef(false);
 
   // Decoding the tone at the third second would delay the alarm, so load early.
   useEffect(() => {
@@ -132,8 +137,9 @@ export function HoldButton({
   }, [clearAll, progress]);
 
   const start = useCallback(() => {
-    if (disabled || busy) return;
+    if (disabled || busy || holdingRef.current) return;
 
+    holdingRef.current = true;
     setHolding(true);
     setElapsed(0);
     tapFeedback();
@@ -181,6 +187,7 @@ export function HoldButton({
     // Only now is it an emergency.
     at(HOLD_MS, () => {
       clearAll();
+      holdingRef.current = false;
       setHolding(false);
       setElapsed(0);
       activatedFeedback();
@@ -190,12 +197,13 @@ export function HoldButton({
   }, [at, busy, clearAll, disabled, onActivate, progress]);
 
   const cancel = useCallback(() => {
-    if (!holding) return;
+    if (!holdingRef.current) return;
+    holdingRef.current = false;
     stopSpeaking();
     cancelledFeedback();
     speakUrgent("Cancelled. No one was called.");
     reset();
-  }, [holding, reset]);
+  }, [reset]);
 
   const fillWidth = progress.interpolate({
     inputRange: [0, 1],

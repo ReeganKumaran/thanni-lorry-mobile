@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 
+import { MapUnavailable } from "./MapUnavailable";
 import { colors, fontSize, fontWeight, radius, space, touchTarget } from "../constants/theme";
 import type { KnownPlace, SafetyState } from "../types/api";
 import type { TrailPoint } from "../hooks/useJourneyMonitor";
@@ -82,9 +83,20 @@ const BASE_HTML = `<!doctype html>
 <body>
 <div id="map"></div>
 <div class="aura-attribution" aria-hidden="true">&copy; OpenStreetMap</div>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  // The library comes from the network, so it can be missing. Say so, rather
+  // than leaving an empty box.
+  window.auraMapFailed = function () {
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({ failed: true }));
+    }
+  };
+</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" onerror="auraMapFailed()"></script>
 <script>
 (function () {
+  if (!window.L) return;
+
   // Zoom buttons are on, and that is an accessibility requirement rather than a
   // preference: with them off, pinch — a two-point drag — was the only way to
   // zoom, which WCAG 2.2 section 2.5.7 (Dragging Movements) does not allow for a
@@ -183,10 +195,13 @@ const BASE_HTML = `<!doctype html>
 
     placeLayer.clearLayers();
     (data.places || []).forEach(function (p) {
+      // A tooltip is parsed as HTML, and a label is whatever someone typed.
+      var label = document.createElement('span');
+      label.textContent = p.label;
       L.circle([p.lat, p.lng], {
         radius: p.radius, color: '${colors.statusSafe}',
         weight: 1, fillOpacity: 0.07
-      }).addTo(placeLayer).bindTooltip(p.label, { permanent: false });
+      }).addTo(placeLayer).bindTooltip(label, { permanent: false });
     });
 
     if (data.here) {
@@ -260,6 +275,10 @@ export function JourneyMap({
   const webviewRef = useRef<WebView>(null);
   const readyRef = useRef(false);
   const [following, setFollowing] = useState(true);
+  const [failed, setFailed] = useState(false);
+  // A fresh WebView per attempt: reload() has no URL to go back to when the
+  // page was handed over as a string.
+  const [attempt, setAttempt] = useState(0);
 
   // Leaflet wants [lat, lng]; the route arrives as [lng, lat].
   //
@@ -323,6 +342,7 @@ export function JourneyMap({
   return (
     <View style={styles.container}>
       <WebView
+        key={attempt}
         ref={webviewRef}
         originWhitelist={["*"]}
         source={{ html: BASE_HTML }}
@@ -357,13 +377,27 @@ export function JourneyMap({
           try {
             const data = JSON.parse(event.nativeEvent.data);
             if (data.following === false) setFollowing(false);
+            if (data.failed === true) setFailed(true);
           } catch {
             // Nothing actionable in a malformed message.
           }
         }}
       />
 
-      {!following ? (
+      {failed ? (
+        <MapUnavailable
+          compact
+          detail="AURA is still monitoring your journey."
+          onRetry={() => {
+            readyRef.current = false;
+            setFailed(false);
+            setFollowing(true);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : null}
+
+      {!following && !failed ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Recentre the map on your position"
@@ -374,7 +408,7 @@ export function JourneyMap({
         </Pressable>
       ) : null}
 
-      {latitude == null ? (
+      {latitude == null && !failed ? (
         <View style={styles.waiting} pointerEvents="none">
           <Text style={styles.waitingLabel}>Waiting for GPS…</Text>
         </View>
@@ -387,8 +421,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: colors.surfaceMuted,
-    borderBottomColor: colors.border,
-    borderBottomWidth: 1,
     overflow: "hidden",
   },
   webview: {

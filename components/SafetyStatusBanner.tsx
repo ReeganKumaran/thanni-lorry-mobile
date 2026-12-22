@@ -43,7 +43,10 @@ export function SafetyStatusBanner({ state, destination, pausedAt, trailing }: P
 
   // Standing inside a saved place is a normal, explained situation, not an
   // attention state — whatever the FSM was mid-transition when you arrived.
-  const { headline, detail, color, marker, mode } = pausedAt
+  // An emergency still outranks it: a place pauses the checks, not an SOS, and
+  // "You're at Home." over a contact being phoned would hide the only line on
+  // the screen that matters.
+  const { headline, detail, color, marker, mode } = pausedAt && base.mode !== "critical"
     ? {
         ...base,
         headline: `You're at ${pausedAt}.`,

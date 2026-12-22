@@ -14,7 +14,8 @@ type Props = {
 };
 
 function formatDistance(meters: number): string {
-  if (meters < 1000) return `${Math.round(meters / 10) * 10} m`;
+  const rounded = Math.round(meters / 10) * 10;
+  if (rounded < 1000) return `${rounded} m`;
   return `${(meters / 1000).toFixed(1)} km`;
 }
 

@@ -16,15 +16,7 @@ import Constants from "expo-constants";
 export const API_PORT = 8200;
 export const API_PREFIX = "/api/v1";
 
-/**
- * The edge CV node (services/edge) runs beside the API on the same machine.
- * Over USB both are reached through `adb reverse`, so the phone talks to
- * localhost for each and never needs a LAN address.
- */
-export const EDGE_PORT = 8001;
-
 let overrideBaseUrl: string | null = null;
-let overrideEdgeUrl: string | null = null;
 
 /**
  * Anything reaching us from the Expo config or process.env is unvalidated at
@@ -52,12 +44,12 @@ function expoHostUri(): string | null {
   return asHostString(config?.hostUri) ?? asHostString(legacy?.debuggerHost);
 }
 
-function fromExpoHost(port: number): string | null {
+function fromExpoHost(): string | null {
   const hostUri = expoHostUri();
   if (!hostUri) return null;
   const host = hostUri.split(":")[0];
   if (!host) return null;
-  return `http://${host}:${port}`;
+  return `http://${host}:${API_PORT}`;
 }
 
 function fromEnv(): string | null {
@@ -67,37 +59,9 @@ function fromEnv(): string | null {
   return raw ? normalize(raw) : null;
 }
 
-function edgeFromEnv(): string | null {
-  const extra = Constants.expoConfig?.extra as Record<string, unknown> | undefined;
-  const raw =
-    asHostString(process.env.EXPO_PUBLIC_AURA_EDGE_URL) ?? asHostString(extra?.auraEdgeUrl);
-  return raw ? normalize(raw) : null;
-}
-
-/** Swap the port on an already-resolved origin, keeping scheme and host. */
-function withPort(origin: string, port: number): string {
-  return origin.replace(/^(https?:\/\/[^/:]+)(?::\d+)?$/i, `$1:${port}`);
-}
-
 /** Root of the backend, without the /api/v1 prefix. */
 export function getApiOrigin(): string {
-  return overrideBaseUrl ?? fromEnv() ?? fromExpoHost(API_PORT) ?? `http://localhost:${API_PORT}`;
-}
-
-/**
- * Root of the edge CV node.
- *
- * A host typed into "Change" on the home screen is about *this laptop*, not
- * about one service on it, so the edge follows it on its own port unless the
- * edge has been pinned separately. Otherwise the resolution order matches the
- * API's.
- */
-export function getEdgeOrigin(): string {
-  if (overrideEdgeUrl) return overrideEdgeUrl;
-  const explicit = edgeFromEnv();
-  if (explicit) return explicit;
-  if (overrideBaseUrl) return withPort(overrideBaseUrl, EDGE_PORT);
-  return fromExpoHost(EDGE_PORT) ?? `http://localhost:${EDGE_PORT}`;
+  return overrideBaseUrl ?? fromEnv() ?? fromExpoHost() ?? `http://localhost:${API_PORT}`;
 }
 
 /** Base URL including the versioned prefix. */
@@ -106,9 +70,37 @@ export function getApiBaseUrl(): string {
 }
 
 /**
+ * Turn what someone typed into an origin, or null when it cannot be a host.
+ *
+ * A pasted path is dropped, since the API prefix is added later. A bare host
+ * with no port is almost always meant to hit the API port — but an https
+ * address is a tunnel or a proxy, and those answer on 443. Adding :8200 to one
+ * made every tunnel unreachable.
+ */
+function toOrigin(value: string): string | null {
+  const match = normalize(value).match(
+    /^(https?):\/\/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?(?:[/?#].*)?$/i,
+  );
+  if (!match) return null;
+
+  const scheme = match[1].toLowerCase();
+  const host = match[2];
+  if (match[3] !== undefined) {
+    const port = Number(match[3]);
+    return port >= 1 && port <= 65_535 ? `${scheme}://${host}:${port}` : null;
+  }
+  return scheme === "https" ? `https://${host}` : `http://${host}:${API_PORT}`;
+}
+
+/** Whether `setApiOrigin` would accept this. Empty is valid: it means automatic. */
+export function isValidHost(value: string): boolean {
+  return asHostString(value) === null || toOrigin(value) !== null;
+}
+
+/**
  * Point the app at a different backend at runtime. Accepts a bare host
  * ("192.168.1.10"), host:port, or a full URL. Pass null to fall back to
- * automatic resolution.
+ * automatic resolution. Anything that is not a host leaves the setting alone.
  */
 export function setApiOrigin(value: string | null): string {
   const host = asHostString(value);
@@ -117,32 +109,11 @@ export function setApiOrigin(value: string | null): string {
     return getApiOrigin();
   }
 
-  let candidate = normalize(host);
-  // A bare host with no port is almost always meant to hit the API port.
-  if (!/:\d+$/.test(candidate.replace(/^https?:\/\//i, ""))) {
-    candidate = `${candidate}:${API_PORT}`;
-  }
-  overrideBaseUrl = candidate;
-  return overrideBaseUrl;
+  overrideBaseUrl = toOrigin(host) ?? overrideBaseUrl;
+  return getApiOrigin();
 }
 
 /** True when the user has pinned a host by hand. */
 export function hasApiOriginOverride(): boolean {
   return overrideBaseUrl !== null;
-}
-
-/** Point the app at a different edge node. Pass null to fall back to automatic. */
-export function setEdgeOrigin(value: string | null): string {
-  const host = asHostString(value);
-  if (host === null) {
-    overrideEdgeUrl = null;
-    return getEdgeOrigin();
-  }
-
-  let candidate = normalize(host);
-  if (!/:\d+$/.test(candidate.replace(/^https?:\/\//i, ""))) {
-    candidate = `${candidate}:${EDGE_PORT}`;
-  }
-  overrideEdgeUrl = candidate;
-  return overrideEdgeUrl;
 }
