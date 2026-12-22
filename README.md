@@ -17,6 +17,11 @@ live in [NINJA981/Thanni-Lorry](https://github.com/NINJA981/Thanni-Lorry).
 | Track safety state between GPS fixes | `GET /api/v1/safety/status?journey_id=` |
 | Read the check-in prompt text | `GET /api/v1/events/history` |
 | Answer a safety check / raise an SOS | `POST /api/v1/safety/checkin?journey_id=` |
+| End a journey | `POST /api/v1/journeys/{id}/complete` |
+| Save, list and remove places where stopping is normal | `POST`, `GET /api/v1/places`, `DELETE /api/v1/places/{id}` |
+| Search for a place, or name a dropped pin | `GET /api/v1/places/search`, `GET /api/v1/places/describe` |
+| See, set or remove the trusted contact | `GET /api/v1/contacts/trusted/status`, `PUT`, `DELETE /api/v1/contacts/trusted` |
+| Check the ground ahead for broken pavement | `POST /api/v1/perception/frame` |
 | Show whether the phone is reaching the backend | `GET /health` |
 
 Spoken guidance runs through `expo-speech` with the audio priority ladder from
@@ -53,7 +58,9 @@ and re-syncing is a single file copy from the backend repo.
 
 `localhost` on a phone is the phone. The app resolves the backend in this order:
 
-1. the host typed into **Change** on the home screen (session-scoped)
+1. the host typed into **Change** on the home screen (session-scoped). A bare
+   host gets port 8200; an `https://` address is taken as a tunnel and keeps its
+   own port. **Find it automatically** goes back to the steps below
 2. `EXPO_PUBLIC_AURA_API_URL` (see `.env.example`)
 3. the Expo dev-server host — in Expo Go this is already the laptop's LAN IP, so
    the app just swaps in port 8200. This is the path that usually works with no
@@ -79,14 +86,21 @@ thanni-lorry-mobile/
 │   └── JourneyScreen.tsx         # status, map, pinned guidance and SOS
 ├── components/
 │   ├── AccessibleButton.tsx      # 64px targets, 96px for safety actions
+│   ├── HoldButton.tsx            # the five-second SOS hold
+│   ├── TextField.tsx             # every text input, with a visible focus edge
+│   ├── Notice.tsx                # one look for errors and warnings
+│   ├── ErrorNotice.tsx           # a failure, with the button that helps with it
+│   ├── EmergencyContactPanel.tsx # who AURA calls, or that it could not check
+│   ├── PlacePanel.tsx            # saved places: set, resize, remove
 │   ├── SafetyStatusBanner.tsx    # plain-language state (AURA_DESIGN.md §11),
 │   │                             #   quiet / attention / critical (§37)
 │   ├── RouteProgress.tsx         # backend remaining distance + progress
-│   ├── SafetyCheckModal.tsx      # full-screen takeover (AURA_DESIGN.md §12)
+│   ├── SafetyCheckModal.tsx      # full-screen takeover, by tap or by voice (§12)
 │   ├── TelemetryPanel.tsx        # off route / stopped for / arrival
 │   └── ConnectionBadge.tsx       # reporting vs. holding updates
 ├── hooks/
 │   ├── useJourneyMonitor.ts      # journey lifecycle + GPS stream + state sync
+│   ├── useConfirmTap.ts          # the second tap before protection is taken away
 │   └── useReducedMotion.ts       # honours the system setting (AURA_DESIGN.md §30)
 ├── services/
 │   ├── api.ts                    # typed client
@@ -107,13 +121,28 @@ creation, on-route and off-route location updates, the `SAFE` → `UNUSUAL` →
 of the event history, and both `SAFE` and `HELP` check-in answers (the latter
 returning `ESCALATED`). Both platforms bundle clean via `expo export`.
 
+## When something fails
+
+Text on a screen is no warning to someone who cannot see it, so failures that
+affect monitoring are spoken as well as shown:
+
+- **An SOS that does not get through** is retried twice, then says so and offers
+  to open the dialler on 112. The silent panic gesture stays silent: it reports
+  with haptics only.
+- **An answer to a safety check that does not get through** is reported inside
+  the takeover, which covers the rest of the app.
+- **Fifteen seconds without the backend, or thirty without GPS**, is announced
+  once, and again when it comes back.
+- **A journey with no planned route** says why at the start and on the journey
+  screen, in the backend's own words.
+
 ## Known gaps for v2
 
 - **Cleartext HTTP is only declared for debug builds.** `usesCleartextTraffic`
   comes from Expo's `android/app/src/debug/AndroidManifest.xml`, which is why the
-  app talks plain HTTP to the API and the edge node today. That manifest does not
-  apply to a release build, so **the first release build will fail to reach either
-  service** — a release blocker, not a bug in the current setup. The fix is a
+  app talks plain HTTP to the API today. That manifest does not apply to a
+  release build, so **the first release build will fail to reach the backend** —
+  a release blocker, not a bug in the current setup. The fix is a
   scoped `networkSecurityConfig` permitting localhost and the private LAN ranges,
   not blanket cleartext.
 - **What the hazard camera can and cannot see.** The edge model reliably finds
@@ -140,8 +169,8 @@ current rather than aspirational.
 
 - **Map.** Leaflet over OpenStreetMap tiles in a `react-native-webview`. No
   Mapbox token, no native map dependency, no API key of any kind.
-- **Camera to the edge node.** Wired end to end: frames go to
-  `services/edge/process-frame`, its events reach the API and the console over
+- **Camera to the hazard detectors.** Wired end to end: frames go to
+  `/api/v1/perception/frame` on the backend, its events reach the console over
   SSE, and hazards are spoken on the phone.
 - **Voice control.** `expo-speech-recognition` for input, with the command
   vocabulary biased into the recogniser and alternatives matched against the
