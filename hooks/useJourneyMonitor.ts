@@ -9,12 +9,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AccessibilityInfo } from "react-native";
 
-import { DEFAULT_PLACE_SIZE, metersForSize } from "../types/api";
+import { DEFAULT_PLACE_SIZE, findPlace, metersForSize } from "../types/api";
 import { directRoute, fetchWalkingRoute } from "../services/routing";
 import type { RoutePoint } from "../services/routing";
 import { searchPlaces } from "../services/geocoding";
 import type {
   CheckinResponse,
+  CheckinResult,
   Journey,
   KnownPlace,
   LocationUpdateBody,
@@ -24,8 +25,10 @@ import type {
   SafetyState,
 } from "../types/api";
 import {
+  ApiError,
   createJourney,
   createPlace,
+  deletePlace,
   fetchPendingSafetyCheck,
   getSafetyStatus,
   listPlaces,
@@ -34,14 +37,36 @@ import {
 import {
   LocationStreamer,
   getCurrentPosition,
+  isLocationSwitchedOn,
   requestLocationPermission,
 } from "../services/location";
-import { activatedFeedback } from "../services/haptics";
-import { presentSafetyState } from "../constants/safety";
+import { activatedFeedback, failedFeedback } from "../services/haptics";
+import { EMERGENCY_NUMBER, presentSafetyState } from "../constants/safety";
 import { speak, speakUrgent } from "../services/speech";
 
 /** How often to ask the backend what it thinks the safety state is. */
 const SAFETY_POLL_MS = 4000;
+
+/** Between attempts to read the prompt behind a safety check. */
+const PENDING_CHECK_RETRY_MS = 3000;
+
+/**
+ * Pauses before sending a call for help again. A dead spot on a street is
+ * usually seconds long, and nobody asking for help should have to notice that
+ * the first try failed.
+ */
+const HELP_RETRY_DELAYS_MS = [1000, 2500];
+
+/**
+ * How long tracking may be quiet before saying so. The screen shows both
+ * immediately; these are for a traveller who is not looking at it, so they wait
+ * out the short gaps every walk has.
+ */
+const OFFLINE_ALERT_MS = 15_000;
+const NO_GPS_ALERT_MS = 30_000;
+
+/** Readings refused in a row before it stops looking like one bad fix. */
+const REJECTIONS_BEFORE_ALERT = 3;
 
 /**
  * The trail drawn on the map. Points closer together than this add nothing but
@@ -51,6 +76,12 @@ const TRAIL_MIN_SPACING_METERS = 6;
 const MAX_TRAIL_POINTS = 2000;
 
 export type MonitorPhase = "idle" | "starting" | "active" | "error";
+
+/** Something that went wrong, and the one thing that would help. */
+export type MonitorError = {
+  message: string;
+  action?: "open-settings" | "call-emergency";
+};
 
 export type Telemetry = {
   routeStatus: RouteStatus;
@@ -90,12 +121,15 @@ export type PlaceState = {
   paused: boolean;
   /** Every place saved so far. */
   saved: KnownPlace[];
-  saving: boolean;
+  /** Label being saved or removed right now, null when nothing is. */
+  busyLabel: string | null;
 };
 
 export type JourneyMonitor = {
   phase: MonitorPhase;
-  error: string | null;
+  /** What starting is waiting on, while `phase` is "starting". */
+  startingStep: string | null;
+  error: MonitorError | null;
   journey: Journey | null;
   safetyState: SafetyState;
   telemetry: Telemetry | null;
@@ -114,10 +148,13 @@ export type JourneyMonitor = {
     coords?: { latitude: number; longitude: number },
     radiusMeters?: number,
   ) => Promise<void>;
+  /** Forget a saved place, so AURA checks in there again. */
+  removePlace: (place: KnownPlace) => Promise<void>;
   /** False while readings are queueing because the backend is unreachable. */
   online: boolean;
   queuedReadings: number;
-  respondingToCheck: boolean;
+  /** The answer currently on its way to the backend, if any. */
+  respondingWith: CheckinResponse | null;
   start: (destination: string) => Promise<void>;
   stop: () => Promise<void>;
   /**
@@ -154,6 +191,14 @@ function roughDistanceMeters(
  */
 const PERSONAL_LABELS = ["home", "work", "office", "college", "school", "station"];
 
+/**
+ * True when a destination only means something once it has been saved. Without
+ * the saved place there is no route, and so no way to notice leaving it.
+ */
+export function needsSavedPlace(text: string, saved: KnownPlace[]): boolean {
+  return PERSONAL_LABELS.includes(text.trim().toLowerCase()) && !findPlace(saved, text);
+}
+
 /** Nobody walks to another continent; a match this far away is the wrong match. */
 const MAX_PLAUSIBLE_DESTINATION_METERS = 100_000;
 
@@ -168,13 +213,11 @@ async function resolveDestination(
   saved: KnownPlace[],
   origin: { latitude: number; longitude: number },
 ): Promise<{ latitude: number; longitude: number } | null> {
-  const wanted = text.trim().toLowerCase();
-
-  const match = saved.find((p) => p.label.toLowerCase() === wanted);
+  const match = findPlace(saved, text);
   if (match) return { latitude: match.latitude, longitude: match.longitude };
 
   // A personal label nobody has saved yet: no route, rather than a wrong one.
-  if (PERSONAL_LABELS.includes(wanted)) return null;
+  if (needsSavedPlace(text, saved)) return null;
 
   try {
     const results = await searchPlaces(text);
@@ -190,9 +233,41 @@ async function resolveDestination(
   }
 }
 
+/**
+ * Send an answer. A call for help is tried again when nothing answered; an
+ * "I'm safe" is not, because the traveller is looking at the prompt and can.
+ */
+async function sendAnswer(
+  journeyId: string,
+  response: CheckinResponse,
+  onRetry: () => void,
+): Promise<CheckinResult> {
+  const delays = response === "HELP" ? HELP_RETRY_DELAYS_MS : [];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const result = await respondToCheckin(journeyId, response);
+      if (response === "HELP" && result.accepted === false) {
+        throw new ApiError("AURA did not accept the call for help.", 409);
+      }
+      return result;
+    } catch (err) {
+      const retryable = !(err instanceof ApiError) || err.retryable;
+      if (!retryable || attempt >= delays.length) throw err;
+      onRetry();
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
+
+/** Clears a message that is over, but never the one offering to call for help. */
+function keepEmergency(previous: MonitorError | null): MonitorError | null {
+  return previous?.action === "call-emergency" ? previous : null;
+}
+
 export function useJourneyMonitor(): JourneyMonitor {
   const [phase, setPhase] = useState<MonitorPhase>("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [startingStep, setStartingStep] = useState<string | null>(null);
+  const [error, setError] = useState<MonitorError | null>(null);
   const [journey, setJourney] = useState<Journey | null>(null);
   const [safetyState, setSafetyState] = useState<SafetyState>("SAFE");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
@@ -200,11 +275,11 @@ export function useJourneyMonitor(): JourneyMonitor {
   const [pendingCheck, setPendingCheck] = useState<PendingSafetyCheck | null>(null);
   const [online, setOnline] = useState(true);
   const [queuedReadings, setQueuedReadings] = useState(0);
-  const [respondingToCheck, setRespondingToCheck] = useState(false);
+  const [respondingWith, setRespondingWith] = useState<CheckinResponse | null>(null);
   const [atPlace, setAtPlace] = useState<string | null>(null);
   const [monitoringPaused, setMonitoringPaused] = useState(false);
   const [savedPlaces, setSavedPlaces] = useState<KnownPlace[]>([]);
-  const [savingPlace, setSavingPlace] = useState(false);
+  const [busyPlace, setBusyPlace] = useState<string | null>(null);
   const [trail, setTrail] = useState<TrailPoint[]>([]);
   const [plannedRoute, setPlannedRoute] = useState<RoutePoint[]>([]);
   const [lastFixAt, setLastFixAt] = useState<number | null>(null);
@@ -215,7 +290,17 @@ export function useJourneyMonitor(): JourneyMonitor {
   const streamerRef = useRef<LocationStreamer>(new LocationStreamer());
   const journeyIdRef = useRef<string | null>(null);
   const safetyStateRef = useRef<SafetyState>("SAFE");
+  const atPlaceRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  /** Set for the whole of `start`: a second tap must not open a second journey. */
+  const startingRef = useRef(false);
+  /** The answer in flight, readable before React has re-rendered. */
+  const respondingRef = useRef<CheckinResponse | null>(null);
+  /** Counts answers, so a slow one cannot overwrite the one that replaced it. */
+  const answerRef = useRef(0);
+  /** When the last answer was accepted. Anything asked before it is stale. */
+  const answeredAtRef = useRef(0);
+  const rejectionsRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -225,6 +310,25 @@ export function useJourneyMonitor(): JourneyMonitor {
       void streamer.stop();
     };
   }, []);
+
+  /**
+   * Single funnel for failures. Text on a screen is no warning at all to
+   * someone who cannot see it, and a journey that quietly failed to start is
+   * the worst thing this app could keep to itself.
+   */
+  const fail = useCallback(
+    (
+      next: MonitorError,
+      { urgent = false, silent = false }: { urgent?: boolean; silent?: boolean } = {},
+    ) => {
+      setError(next);
+      if (silent) return;
+      if (urgent) speakUrgent(next.message);
+      else speak(next.message, "navigation", { repeat: true });
+      AccessibilityInfo.announceForAccessibility(next.message);
+    },
+    [],
+  );
 
   /**
    * Single funnel for safety state, whether it arrived on a location response
@@ -251,7 +355,7 @@ export function useJourneyMonitor(): JourneyMonitor {
   }, []);
 
   const handleTelemetry = useCallback(
-    (reading: LocationUpdateBody, result: LocationUpdateResult) => {
+    (reading: LocationUpdateBody, result: LocationUpdateResult, sentAt: number) => {
       if (!mountedRef.current) return;
       setLastReading(reading);
       setTelemetry({
@@ -262,27 +366,38 @@ export function useJourneyMonitor(): JourneyMonitor {
       });
 
       const place = result.at_place ?? null;
-      setAtPlace((previous) => {
-        if (previous === place) return previous;
+      if (atPlaceRef.current !== place) {
+        atPlaceRef.current = place;
+        setAtPlace(place);
         if (place) speak(`You're at ${place}. I'll stop checking in.`, "navigation");
-        else if (previous) speak("Monitoring your journey again.", "navigation");
-        return place;
-      });
+        else speak("Monitoring your journey again.", "navigation");
+      }
       setMonitoringPaused(result.monitoring_paused === true);
 
-      applySafetyState(result.safety_state);
+      // A reading that left before "I'm safe" was accepted still says CHECKING,
+      // and would put the question straight back on screen.
+      if (sentAt > answeredAtRef.current) applySafetyState(result.safety_state);
     },
     [applySafetyState],
   );
 
   const start = useCallback(
     async (destination: string) => {
+      if (startingRef.current || journeyIdRef.current) return;
+
       const trimmed = destination.trim();
       if (!trimmed) {
-        setError("Tell AURA where you're heading first.");
+        fail({ message: "Tell AURA where you're heading first." });
         return;
       }
 
+      const step = (line: string) => {
+        if (!mountedRef.current) return;
+        setStartingStep(line);
+        AccessibilityInfo.announceForAccessibility(line);
+      };
+
+      startingRef.current = true;
       setPhase("starting");
       setError(null);
 
@@ -290,13 +405,31 @@ export function useJourneyMonitor(): JourneyMonitor {
         const permission = await requestLocationPermission();
         if (!permission.granted) {
           setPhase("error");
-          setError(
+          fail(
             permission.blocked
-              ? "Location is turned off for AURA. Turn it on in Settings to be monitored."
-              : "AURA needs your location to monitor this journey.",
+              ? {
+                  message:
+                    "Location is turned off for AURA. Turn it on in Settings to be monitored.",
+                  action: "open-settings",
+                }
+              : { message: "AURA needs your location to monitor this journey." },
+            { urgent: true },
           );
           return;
         }
+        if (!(await isLocationSwitchedOn())) {
+          setPhase("error");
+          fail(
+            {
+              message:
+                "Location is switched off on this phone. Turn it on, then start again.",
+            },
+            { urgent: true },
+          );
+          return;
+        }
+
+        step("Finding where you are…");
 
         // Start the journey from where the traveller actually is, so route
         // deviation is measured against a real origin.
@@ -312,6 +445,7 @@ export function useJourneyMonitor(): JourneyMonitor {
         // back to searching OpenStreetMap for the text the traveller typed.
         let route: RoutePoint[] = [];
         if (origin) {
+          step("Planning your route…");
           const destination = await resolveDestination(trimmed, savedPlaces, origin);
           if (destination) {
             // A straight line beats no route at all: deviation needs something
@@ -323,6 +457,7 @@ export function useJourneyMonitor(): JourneyMonitor {
           }
         }
 
+        step("Connecting to AURA…");
         const created = await createJourney({
           destination_text: trimmed,
           ...(origin
@@ -346,6 +481,7 @@ export function useJourneyMonitor(): JourneyMonitor {
         setTelemetry(null);
         setLastReading(origin);
         setPendingCheck(null);
+        setTrail([]);
         setPlannedRoute(route);
         setQueuedReadings(0);
         setOnline(true);
@@ -353,6 +489,11 @@ export function useJourneyMonitor(): JourneyMonitor {
         setFixCount(0);
         setDistanceMeters(0);
         setStartedAt(Date.now());
+        atPlaceRef.current = null;
+        setAtPlace(null);
+        setMonitoringPaused(false);
+        rejectionsRef.current = 0;
+        answeredAtRef.current = 0;
         setPhase("active");
 
         await streamerRef.current.start(created.id, {
@@ -386,13 +527,27 @@ export function useJourneyMonitor(): JourneyMonitor {
             });
           },
           onConnectionChange: (isOnline) => {
+            if (isOnline) rejectionsRef.current = 0;
             if (mountedRef.current) setOnline(isOnline);
           },
           onBufferChange: (count) => {
             if (mountedRef.current) setQueuedReadings(count);
           },
-          onError: () => {
-            // Buffered and retried by the streamer; the banner carries the state.
+          onError: (err) => {
+            // Unreachable is buffered and retried by the streamer, and the
+            // badge carries it. Refused is different: the backend is there and
+            // will not take this journey's readings, so nothing is watching.
+            if (!mountedRef.current) return;
+            if (!(err instanceof ApiError) || err.retryable) return;
+            rejectionsRef.current += 1;
+            if (rejectionsRef.current !== REJECTIONS_BEFORE_ALERT) return;
+            fail(
+              {
+                message:
+                  "AURA isn't accepting your location, so this journey isn't being monitored. End it and start again.",
+              },
+              { urgent: true },
+            );
           },
         });
 
@@ -402,17 +557,32 @@ export function useJourneyMonitor(): JourneyMonitor {
           return;
         }
 
+        const name = created.destination.name ?? trimmed;
         speak(
-          `Monitoring your journey to ${created.destination.name ?? trimmed}.`,
+          route.length >= 2
+            ? `Monitoring your journey to ${name}.`
+            : `Monitoring your journey to ${name}. I couldn't plan a route, so I'll only notice long stops.`,
           "navigation",
         );
       } catch (err) {
+        // A journey whose GPS never attached is not running, whatever the
+        // backend thinks, and must not block the next attempt.
+        journeyIdRef.current = null;
+        await streamerRef.current.stop();
         if (!mountedRef.current) return;
+        setJourney(null);
         setPhase("error");
-        setError(err instanceof Error ? err.message : "Could not start the journey.");
+        const reason = err instanceof Error ? err.message : "Something went wrong.";
+        fail(
+          { message: `Your journey hasn't started. ${reason}` },
+          { urgent: true },
+        );
+      } finally {
+        startingRef.current = false;
+        if (mountedRef.current) setStartingStep(null);
       }
     },
-    [handleTelemetry, savedPlaces],
+    [fail, handleTelemetry, savedPlaces],
   );
 
   const stop = useCallback(async () => {
@@ -426,6 +596,7 @@ export function useJourneyMonitor(): JourneyMonitor {
     setPendingCheck(null);
     setSafetyState("SAFE");
     setQueuedReadings(0);
+    atPlaceRef.current = null;
     setAtPlace(null);
     setMonitoringPaused(false);
     setTrail([]);
@@ -439,38 +610,73 @@ export function useJourneyMonitor(): JourneyMonitor {
 
   const respond = useCallback(
     async (response: CheckinResponse, options?: { silent?: boolean }) => {
-    const journeyId = journeyIdRef.current;
-    if (!journeyId) return;
+      const journeyId = journeyIdRef.current;
+      if (!journeyId) return;
 
-    setRespondingToCheck(true);
-    try {
-      const result = await respondToCheckin(journeyId, response);
-      if (!mountedRef.current) return;
-      setPendingCheck(null);
-      safetyStateRef.current = result.new_safety_state;
-      setSafetyState(result.new_safety_state);
-      if (options?.silent) {
-        // The covert gesture must not announce itself: saying "I'm notifying
-        // your trusted contact now" out loud is exactly the outcome it was
-        // built to avoid. A haptic burst confirms it without being overheard.
-        activatedFeedback();
-      } else {
-        speakUrgent(
-          response === "HELP"
-            ? "I'm here. I'm notifying your trusted contact now."
-            : "Okay. I'll keep monitoring your journey.",
-        );
+      // Nothing replaces a call for help that is on its way. Help replaces
+      // anything else, though: having just tapped "I'm safe" must not lock the
+      // other button for as long as a slow connection takes.
+      if (respondingRef.current === "HELP" || respondingRef.current === response) return;
+
+      const silent = options?.silent === true;
+      answerRef.current += 1;
+      const answer = answerRef.current;
+      respondingRef.current = response;
+      setRespondingWith(response);
+      setError(null);
+
+      // The covert gesture must not announce itself: saying "I'm notifying your
+      // trusted contact now" out loud is exactly the outcome it was built to
+      // avoid. Haptics confirm it, or its failure, without being overheard.
+      if (response === "HELP" && !silent) {
+        speakUrgent("I'm here. I'm notifying your trusted contact now.");
       }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(
-        err instanceof Error ? err.message : "Could not send your answer to AURA.",
-      );
-    } finally {
-      if (mountedRef.current) setRespondingToCheck(false);
-    }
+
+      try {
+        const result = await sendAnswer(journeyId, response, () => {
+          if (!silent) speakUrgent("No answer yet. I'm still trying.");
+        });
+        if (!mountedRef.current || answerRef.current !== answer) return;
+
+        answeredAtRef.current = Date.now();
+        // The journey may have been ended while this was on its way.
+        if (journeyIdRef.current === journeyId) {
+          setPendingCheck(null);
+          safetyStateRef.current = result.new_safety_state;
+          setSafetyState(result.new_safety_state);
+        }
+
+        if (silent) activatedFeedback();
+        else if (response !== "HELP") {
+          speakUrgent("Okay. I'll keep monitoring your journey.");
+        } else if (result.new_safety_state === "ESCALATED") {
+          speakUrgent(presentSafetyState("ESCALATED").headline);
+        } else {
+          speakUrgent("AURA has your call for help.");
+        }
+      } catch {
+        if (!mountedRef.current || answerRef.current !== answer) return;
+        failedFeedback();
+        fail(
+          response === "HELP"
+            ? {
+                message: `I couldn't reach AURA, so your contact may not have been told. Try again, or call ${EMERGENCY_NUMBER}.`,
+                action: "call-emergency",
+              }
+            : {
+                message:
+                  "Your answer didn't reach AURA, so your contact may still be alerted. Try again.",
+              },
+          { urgent: true, silent },
+        );
+      } finally {
+        if (answerRef.current === answer) {
+          respondingRef.current = null;
+          if (mountedRef.current) setRespondingWith(null);
+        }
+      }
     },
-    [],
+    [fail],
   );
 
   // Poll the backend for safety state. Location responses carry it too, but a
@@ -484,10 +690,11 @@ export function useJourneyMonitor(): JourneyMonitor {
       const journeyId = journeyIdRef.current;
       if (!journeyId) return;
 
+      const askedAt = Date.now();
       try {
         const status = await getSafetyStatus(journeyId);
         if (cancelled || !mountedRef.current) return;
-        applySafetyState(status.safety_state);
+        if (askedAt > answeredAtRef.current) applySafetyState(status.safety_state);
       } catch {
         // The streamer already surfaces connectivity; nothing to add here.
       }
@@ -507,24 +714,81 @@ export function useJourneyMonitor(): JourneyMonitor {
     if (safetyState !== "CHECKING" || pendingCheck !== null) return;
 
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const journeyId = journeyIdRef.current;
     if (!journeyId) return;
 
-    void (async () => {
+    const load = async () => {
       try {
         const check = await fetchPendingSafetyCheck(journeyId);
-        if (cancelled || !mountedRef.current || !check) return;
-        setPendingCheck(check);
-        speakUrgent(check.message);
+        if (cancelled || !mountedRef.current) return;
+        if (check) {
+          setPendingCheck(check);
+          speakUrgent(check.message);
+          return;
+        }
       } catch {
-        // Fall back to the generic prompt rendered by the modal.
+        // The modal renders a generic prompt meanwhile.
       }
-    })();
+      // Asked again: this carries both the reason and the countdown, and one
+      // lost request used to leave the traveller without either.
+      if (!cancelled) timer = setTimeout(() => void load(), PENDING_CHECK_RETRY_MS);
+    };
+
+    void load();
 
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
     };
   }, [safetyState, pendingCheck]);
+
+  // Say when the backend has been out of reach for a while, and when it is back.
+  const offlineAlertedRef = useRef(false);
+  useEffect(() => {
+    if (phase !== "active") {
+      offlineAlertedRef.current = false;
+      return;
+    }
+    if (online) {
+      if (offlineAlertedRef.current) {
+        offlineAlertedRef.current = false;
+        speak("I'm back in touch with AURA.", "navigation", { repeat: true });
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      offlineAlertedRef.current = true;
+      speak(
+        "I've lost contact with AURA. I'm holding your latest updates until it's back.",
+        "navigation",
+        { repeat: true },
+      );
+    }, OFFLINE_ALERT_MS);
+    return () => clearTimeout(timer);
+  }, [phase, online]);
+
+  // The same for GPS. Every fix restarts the wait.
+  const gpsAlertedRef = useRef(false);
+  useEffect(() => {
+    if (phase !== "active") {
+      gpsAlertedRef.current = false;
+      return;
+    }
+    if (gpsAlertedRef.current && lastFixAt !== null) {
+      gpsAlertedRef.current = false;
+      speak("GPS is back.", "navigation", { repeat: true });
+    }
+    const timer = setTimeout(() => {
+      gpsAlertedRef.current = true;
+      speak(
+        "I'm not getting GPS, so I can't tell where you are right now.",
+        "navigation",
+        { repeat: true },
+      );
+    }, NO_GPS_ALERT_MS);
+    return () => clearTimeout(timer);
+  }, [phase, lastFixAt]);
 
   const refreshPlaces = useCallback(async () => {
     try {
@@ -542,7 +806,8 @@ export function useJourneyMonitor(): JourneyMonitor {
       coords?: { latitude: number; longitude: number },
       radiusMeters: number = metersForSize(DEFAULT_PLACE_SIZE),
     ) => {
-      setSavingPlace(true);
+      setBusyPlace(label);
+      setError(keepEmergency);
 
       let point = coords ?? lastReading;
       if (!point) {
@@ -550,25 +815,40 @@ export function useJourneyMonitor(): JourneyMonitor {
         try {
           const permission = await requestLocationPermission();
           if (!permission.granted) {
-            setError(
-              "AURA needs your location to save this spot. Use \u201COn map\u201D instead.",
-            );
-            setSavingPlace(false);
+            fail({
+              message:
+                "AURA needs your location to save this spot. Use \u201COn map\u201D instead.",
+            });
+            setBusyPlace(null);
             return;
           }
           point = await getCurrentPosition();
         } catch {
-          setError("Couldn't get a GPS fix. Use \u201COn map\u201D instead.");
-          setSavingPlace(false);
+          if (!mountedRef.current) return;
+          fail({ message: "Couldn't get a GPS fix. Use \u201COn map\u201D instead." });
+          setBusyPlace(null);
           return;
         }
       }
 
       try {
-        await createPlace(label, point.latitude, point.longitude, radiusMeters);
+        const saved = await createPlace(
+          label,
+          point.latitude,
+          point.longitude,
+          radiusMeters,
+        );
         if (!mountedRef.current) return;
+        // Shown straight away; the refresh below settles any difference.
+        if (saved?.id) {
+          setSavedPlaces((previous) => [
+            ...previous.filter((p) => p.label.toLowerCase() !== label.toLowerCase()),
+            saved,
+          ]);
+        }
         // Only claim to be there when the point came from the live GPS fix.
         if (!coords && phase === "active") {
+          atPlaceRef.current = label;
           setAtPlace(label);
           setMonitoringPaused(true);
         }
@@ -581,12 +861,45 @@ export function useJourneyMonitor(): JourneyMonitor {
         await refreshPlaces();
       } catch (err) {
         if (!mountedRef.current) return;
-        setError(err instanceof Error ? err.message : `Could not save ${label}.`);
+        const reason = err instanceof Error ? ` ${err.message}` : "";
+        fail({ message: `Could not save ${label}.${reason}` });
       } finally {
-        if (mountedRef.current) setSavingPlace(false);
+        if (mountedRef.current) setBusyPlace(null);
       }
     },
-    [lastReading, refreshPlaces, phase],
+    [fail, lastReading, refreshPlaces, phase],
+  );
+
+  /**
+   * Forget a place. Checks are paused wherever a place covers, so one saved in
+   * the wrong spot is a gap in monitoring that has to be removable.
+   */
+  const removePlace = useCallback(
+    async (target: KnownPlace) => {
+      setBusyPlace(target.label);
+      setError(keepEmergency);
+      try {
+        await deletePlace(target.id);
+        if (!mountedRef.current) return;
+        setSavedPlaces((previous) => previous.filter((p) => p.id !== target.id));
+        if (atPlaceRef.current === target.label) {
+          atPlaceRef.current = null;
+          setAtPlace(null);
+          setMonitoringPaused(false);
+        }
+        speak(`${target.label} removed. I'll check in there again.`, "navigation", {
+          repeat: true,
+        });
+        await refreshPlaces();
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const reason = err instanceof Error ? ` ${err.message}` : "";
+        fail({ message: `Could not remove ${target.label}.${reason}` });
+      } finally {
+        if (mountedRef.current) setBusyPlace(null);
+      }
+    },
+    [fail, refreshPlaces],
   );
 
   useEffect(() => {
@@ -597,6 +910,7 @@ export function useJourneyMonitor(): JourneyMonitor {
 
   return {
     phase,
+    startingStep,
     error,
     journey,
     safetyState,
@@ -610,12 +924,13 @@ export function useJourneyMonitor(): JourneyMonitor {
       current: atPlace,
       paused: monitoringPaused,
       saved: savedPlaces,
-      saving: savingPlace,
+      busyLabel: busyPlace,
     },
     savePlace,
+    removePlace,
     online,
     queuedReadings,
-    respondingToCheck,
+    respondingWith,
     start,
     stop,
     respond,

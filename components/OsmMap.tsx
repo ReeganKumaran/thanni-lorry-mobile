@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { WebView } from "react-native-webview";
 
-import { colors } from "../constants/theme";
+import { MapUnavailable } from "./MapUnavailable";
+import { colors, radius } from "../constants/theme";
 
 type Props = {
   latitude: number;
@@ -20,7 +21,7 @@ type Props = {
  * native maps component on Android. Attribution is required by the OSM tile
  * usage policy and is rendered in the corner.
  */
-function buildHtml(lat: number, lng: number, radius: number): string {
+function buildHtml(lat: number, lng: number, metres: number): string {
   return `<!doctype html>
 <html>
 <head>
@@ -34,9 +35,20 @@ function buildHtml(lat: number, lng: number, radius: number): string {
 </head>
 <body>
 <div id="map"></div>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  // The library comes from the network, so it can be missing. Say so, rather
+  // than leaving an empty box.
+  window.auraMapFailed = function () {
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({ failed: true }));
+    }
+  };
+</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" onerror="auraMapFailed()"></script>
 <script>
   (function () {
+    if (!window.L) return;
+
     var send = function (lat, lng) {
       if (window.ReactNativeWebView) {
         window.ReactNativeWebView.postMessage(JSON.stringify({ lat: lat, lng: lng }));
@@ -52,7 +64,7 @@ function buildHtml(lat: number, lng: number, radius: number): string {
 
     var marker = L.marker([${lat}, ${lng}], { draggable: true }).addTo(map);
     var ring = L.circle([${lat}, ${lng}], {
-      radius: ${radius}, color: '${colors.statusInfo}', weight: 1, fillOpacity: 0.08
+      radius: ${metres}, color: '${colors.statusInfo}', weight: 1, fillOpacity: 0.08
     }).addTo(map);
 
     var move = function (latlng) {
@@ -85,6 +97,10 @@ function buildHtml(lat: number, lng: number, radius: number): string {
 export function OsmMap({ latitude, longitude, onPick, radiusMeters = 150 }: Props) {
   const webviewRef = useRef<WebView>(null);
   const lastSentRef = useRef<string>("");
+  const [failed, setFailed] = useState(false);
+  // Changing the key mounts a fresh WebView: reload() has no URL to go back to
+  // when the page was handed over as a string.
+  const [attempt, setAttempt] = useState(0);
 
   // Rebuilding the HTML would reload the map, losing the traveller's zoom and
   // pan. Build it once from the opening position and push later moves in.
@@ -116,6 +132,7 @@ export function OsmMap({ latitude, longitude, onPick, radiusMeters = 150 }: Prop
   return (
     <View style={styles.container}>
       <WebView
+        key={attempt}
         ref={webviewRef}
         originWhitelist={["*"]}
         source={{ html }}
@@ -128,9 +145,22 @@ export function OsmMap({ latitude, longitude, onPick, radiusMeters = 150 }: Prop
         onShouldStartLoadWithRequest={(request) =>
           request.url === "about:blank" || request.url.startsWith("data:")
         }
+        // Anything injected before the page was ready went nowhere, so the
+        // pin could sit in one place while the address and the save button
+        // meant another. Put it where it belongs once there is a map.
+        onLoadEnd={() => {
+          webviewRef.current?.injectJavaScript(
+            `window.auraSetCenter && window.auraSetCenter(${latitude}, ${longitude});` +
+              `window.auraSetRadius && window.auraSetRadius(${radiusMeters}); true;`,
+          );
+        }}
         onMessage={(event) => {
           try {
-            const { lat, lng } = JSON.parse(event.nativeEvent.data);
+            const { lat, lng, failed: missing } = JSON.parse(event.nativeEvent.data);
+            if (missing === true) {
+              setFailed(true);
+              return;
+            }
             if (typeof lat === "number" && typeof lng === "number") {
               lastSentRef.current = `${lat.toFixed(6)},${lng.toFixed(6)}`;
               onPick(lat, lng);
@@ -140,6 +170,16 @@ export function OsmMap({ latitude, longitude, onPick, radiusMeters = 150 }: Prop
           }
         }}
       />
+
+      {failed ? (
+        <MapUnavailable
+          detail="Check your connection. You can still search for an address above."
+          onRetry={() => {
+            setFailed(false);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -150,7 +190,7 @@ const styles = StyleSheet.create({
     // The picker gives the map the screen, so this is only a floor for small
     // devices — high enough to be usable, low enough to leave the footer room.
     minHeight: 200,
-    borderRadius: 12,
+    borderRadius: radius.md,
     overflow: "hidden",
     borderWidth: 1,
     borderColor: colors.border,

@@ -23,6 +23,8 @@ import { speakUrgent, stopSpeaking } from "../services/speech";
 type Props = {
   label: string;
   holdingLabel?: string;
+  /** Shown while the action it triggered is still going through. */
+  busyLabel?: string;
   disabled?: boolean;
   busy?: boolean;
   onActivate: () => void;
@@ -81,6 +83,7 @@ export const HOLD_TIMING_HINT =
 export function HoldButton({
   label,
   holdingLabel = "Keep holding",
+  busyLabel,
   disabled = false,
   busy = false,
   onActivate,
@@ -91,6 +94,11 @@ export function HoldButton({
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
   const [elapsed, setElapsed] = useState(0);
   const [holding, setHolding] = useState(false);
+  // The truth about the hold, readable the instant it changes. The finger lifts
+  // after the SOS has fired, and a release handler still holding the previous
+  // render's state announced "Cancelled. No one was called." over a real call
+  // for help.
+  const holdingRef = useRef(false);
 
   // Decoding the tone at the third second would delay the alarm, so load early.
   useEffect(() => {
@@ -124,8 +132,9 @@ export function HoldButton({
   }, [clearAll, progress]);
 
   const start = useCallback(() => {
-    if (disabled || busy) return;
+    if (disabled || busy || holdingRef.current) return;
 
+    holdingRef.current = true;
     setHolding(true);
     setElapsed(0);
     tapFeedback();
@@ -173,6 +182,7 @@ export function HoldButton({
     // Only now is it an emergency.
     at(HOLD_MS, () => {
       clearAll();
+      holdingRef.current = false;
       setHolding(false);
       setElapsed(0);
       activatedFeedback();
@@ -182,12 +192,13 @@ export function HoldButton({
   }, [at, busy, clearAll, disabled, onActivate, progress]);
 
   const cancel = useCallback(() => {
-    if (!holding) return;
+    if (!holdingRef.current) return;
+    holdingRef.current = false;
     stopSpeaking();
     cancelledFeedback();
     speakUrgent("Cancelled. No one was called.");
     reset();
-  }, [holding, reset]);
+  }, [reset]);
 
   const fillWidth = progress.interpolate({
     inputRange: [0, 1],
@@ -200,7 +211,7 @@ export function HoldButton({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={busy && busyLabel ? busyLabel : label}
       // The caller supplies the consequence; the timings come from here, so
       // the numbers a screen reader announces cannot drift from the ladder.
       accessibilityHint={
@@ -213,7 +224,7 @@ export function HoldButton({
       style={[
         styles.base,
         holding && isContinuous(elapsed) && styles.alarming,
-        inactive && styles.inactive,
+        inactive && !(busy && busyLabel) && styles.inactive,
         style,
       ]}
     >
@@ -221,11 +232,13 @@ export function HoldButton({
 
       <View style={styles.content}>
         <Text style={styles.label}>
-          {holding ? `${holdingLabel} · ${remaining}` : label}
+          {holding ? `${holdingLabel} · ${remaining}` : busy && busyLabel ? busyLabel : label}
         </Text>
-        <Text style={styles.hint}>
-          {holding ? "Release to cancel" : `Hold ${HOLD_SECONDS}s`}
-        </Text>
+        {busy && busyLabel ? null : (
+          <Text style={styles.hint}>
+            {holding ? "Release to cancel" : `Hold for ${HOLD_SECONDS} seconds`}
+          </Text>
+        )}
       </View>
     </Pressable>
   );
@@ -261,14 +274,14 @@ const styles = StyleSheet.create({
   },
   label: {
     color: "#FFFFFF",
-    fontSize: fontSize.cardTitle,
+    fontSize: fontSize.section,
     fontWeight: fontWeight.semibold,
     letterSpacing: 0.2,
+    textAlign: "center",
   },
   hint: {
     color: "#FFFFFF",
-    fontSize: fontSize.meta,
-    opacity: 0.85,
+    fontSize: fontSize.body,
   },
   inactive: {
     opacity: 0.45,

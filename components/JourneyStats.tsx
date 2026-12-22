@@ -38,8 +38,11 @@ export function JourneyStats({ fix, accuracyMeters }: Props) {
     return () => clearInterval(timer);
   }, []);
 
-  const elapsed = fix.startedAt ? Math.floor((now - fix.startedAt) / 1000) : 0;
-  const sinceFix = fix.lastFixAt ? Math.floor((now - fix.lastFixAt) / 1000) : null;
+  // `now` ticks once a second, so a fix can be newer than it. Clamped, or the
+  // clock briefly reads "-1:-1".
+  const secondsSince = (then: number) => Math.max(0, Math.floor((now - then) / 1000));
+  const elapsed = fix.startedAt ? secondsSince(fix.startedAt) : 0;
+  const sinceFix = fix.lastFixAt ? secondsSince(fix.lastFixAt) : null;
   const stale = sinceFix !== null && sinceFix > STALE_AFTER_SECONDS;
 
   const liveLabel =
@@ -56,22 +59,32 @@ export function JourneyStats({ fix, accuracyMeters }: Props) {
   return (
     <View style={styles.container}>
       <View style={styles.row}>
-        <Stat label="Elapsed" value={formatClock(elapsed)} />
+        <Stat
+          label="Elapsed"
+          value={formatClock(elapsed)}
+          spoken={spokenDuration(elapsed)}
+        />
         <Stat label="Walked" value={formatDistance(fix.distanceMeters)} />
         <Stat
           label="GPS"
           value={accuracyMeters != null ? `±${Math.round(accuracyMeters)} m` : "—"}
+          spoken={
+            accuracyMeters != null
+              ? `accurate to ${Math.round(accuracyMeters)} metres`
+              : "not available yet"
+          }
         />
       </View>
 
       <View
         accessible
         accessibilityRole="text"
-        accessibilityLabel={`${liveLabel}. ${fix.count} location updates sent.`}
+        // "Recorded", not "sent": the count also climbs while offline.
+        accessibilityLabel={`${liveLabel}. ${fix.count} location updates recorded.`}
         style={styles.liveRow}
       >
         <View style={[styles.dot, { backgroundColor: liveColor }]} />
-        <Text style={[styles.liveLabel, { color: liveColor }]}>{liveLabel}</Text>
+        <Text style={styles.liveLabel}>{liveLabel}</Text>
         <Text style={styles.count}>
           {fix.count} update{fix.count === 1 ? "" : "s"}
         </Text>
@@ -80,9 +93,24 @@ export function JourneyStats({ fix, accuracyMeters }: Props) {
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+/** "1:05" is read out as a time of day or a ratio. Say what it is. */
+function spokenDuration(totalSeconds: number): string {
+  const minutes = Math.floor(totalSeconds / 60);
+  if (minutes < 1) return `${totalSeconds} seconds`;
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+function Stat({
+  label,
+  value,
+  spoken = value,
+}: {
+  label: string;
+  value: string;
+  spoken?: string;
+}) {
   return (
-    <View accessible accessibilityLabel={`${label} ${value}`} style={styles.stat}>
+    <View accessible accessibilityLabel={`${label} ${spoken}`} style={styles.stat}>
       <Text style={styles.value}>{value}</Text>
       <Text style={styles.label}>{label}</Text>
     </View>
@@ -105,7 +133,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.semibold,
   },
   label: {
-    color: colors.textMuted,
+    color: colors.textSecondary,
     fontSize: fontSize.meta,
   },
   liveRow: {
@@ -119,12 +147,13 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   liveLabel: {
+    color: colors.text,
     flex: 1,
     fontSize: fontSize.meta,
     fontWeight: fontWeight.medium,
   },
   count: {
-    color: colors.textMuted,
+    color: colors.textSecondary,
     fontSize: fontSize.meta,
   },
 });

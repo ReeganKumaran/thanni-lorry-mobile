@@ -7,13 +7,16 @@ type Props = {
   telemetry: Telemetry | null;
   etaSeconds: number | null;
   distanceMeters: number | null;
+  /** Left to walk along the planned route, when there is one. */
+  remainingMeters: number | null;
 };
 
 function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   if (total < 60) return `${total} sec`;
   const minutes = Math.round(total / 60);
-  return `${minutes} min`;
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
 function formatDistance(meters: number): string {
@@ -31,7 +34,12 @@ function formatDrift(seconds: number): string {
  * Journey facts, kept deliberately small. AURA_DESIGN.md rule 5: do not
  * overload the screen with telemetry.
  */
-export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props) {
+export function TelemetryPanel({
+  telemetry,
+  etaSeconds,
+  distanceMeters,
+  remainingMeters,
+}: Props) {
   const rows: { label: string; value: string }[] = [];
 
   if (etaSeconds != null && distanceMeters != null) {
@@ -39,6 +47,10 @@ export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props)
       label: "Planned",
       value: `${formatDuration(etaSeconds)} · ${formatDistance(distanceMeters)}`,
     });
+  }
+
+  if (remainingMeters != null) {
+    rows.push({ label: "Still to go", value: formatDistance(remainingMeters) });
   }
 
   if (telemetry) {
@@ -66,8 +78,15 @@ export function TelemetryPanel({ telemetry, etaSeconds, distanceMeters }: Props)
 
   return (
     <View style={styles.container}>
-      {rows.map((row) => (
-        <View key={row.label} style={styles.row}>
+      {rows.map((row, index) => (
+        // One stop per fact: a label and its value read as separate items mean
+        // nothing on their own.
+        <View
+          key={row.label}
+          accessible
+          accessibilityLabel={`${row.label}: ${row.value}`}
+          style={[styles.row, index > 0 && styles.rowDivider]}
+        >
           <Text style={styles.label}>{row.label}</Text>
           <Text style={styles.value}>{row.value}</Text>
         </View>
@@ -91,6 +110,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingVertical: space.compact,
   },
+  rowDivider: {
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+  },
   label: {
     color: colors.textSecondary,
     fontSize: fontSize.body,
@@ -101,7 +124,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.medium,
   },
   waiting: {
-    color: colors.textMuted,
+    color: colors.textSecondary,
     fontSize: fontSize.body,
     paddingVertical: space.compact,
   },

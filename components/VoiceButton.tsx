@@ -6,6 +6,8 @@ import { colors, fontSize, fontWeight, radius, space, touchTarget } from "../con
 type Props = {
   listening: boolean;
   onPress: () => void;
+  /** Overrides the default examples where only some commands apply. */
+  hint?: string;
   /** What AURA last heard — shown for a sighted helper, spoken for everyone else. */
   lastHeard?: string | null;
   style?: StyleProp<ViewStyle>;
@@ -18,13 +20,19 @@ type Props = {
  * control by sweeping a finger, and a small target in a corner is no target at
  * all. It sits in the same place on every screen so it can be found by memory.
  */
-export function VoiceButton({ listening, onPress, lastHeard, style }: Props) {
+export function VoiceButton({
+  listening,
+  onPress,
+  hint = "Say: I'm safe, I need help, where am I, or take me to home.",
+  lastHeard,
+  style,
+}: Props) {
   return (
     <View style={style}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={listening ? "Listening. Tap to stop." : "Speak to AURA"}
-        accessibilityHint="Say: I'm safe, I need help, where am I, or take me to home."
+        accessibilityHint={hint}
         accessibilityState={{ busy: listening }}
         onPress={onPress}
         style={({ pressed }) => [
@@ -123,7 +131,7 @@ const styles = StyleSheet.create({
     width: 12,
   },
   heard: {
-    color: colors.textMuted,
+    color: colors.textSecondary,
     fontSize: fontSize.meta,
     paddingTop: space.micro,
     textAlign: "center",

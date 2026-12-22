@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 
-import { colors, fontSize, fontWeight, radius, space } from "../constants/theme";
+import { MapUnavailable } from "./MapUnavailable";
+import { colors, fontSize, fontWeight, radius, space, touchTarget } from "../constants/theme";
 import type { KnownPlace, SafetyState } from "../types/api";
 import type { TrailPoint } from "../hooks/useJourneyMonitor";
 
@@ -64,9 +65,20 @@ const BASE_HTML = `<!doctype html>
 </head>
 <body>
 <div id="map"></div>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  // The library comes from the network, so it can be missing. Say so, rather
+  // than leaving an empty box.
+  window.auraMapFailed = function () {
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({ failed: true }));
+    }
+  };
+</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" onerror="auraMapFailed()"></script>
 <script>
 (function () {
+  if (!window.L) return;
+
   var map = L.map('map', { zoomControl: false, attributionControl: true })
              .setView([13.0827, 80.2707], 16);
   var FOLLOW_ZOOM = 16;
@@ -111,15 +123,28 @@ const BASE_HTML = `<!doctype html>
       }).addTo(routeLayer).bindTooltip('Destination');
     }
 
-    // Actual route, drawn in segments so a deviation shows where it happened.
+    // Actual route, one line per stretch of the same colour, so a deviation
+    // shows where it happened. One line per step meant rebuilding thousands of
+    // layers a second by the end of a long walk.
     trailLayer.clearLayers();
     var pts = data.trail || [];
+    var stretch = null;
+    var colour = null;
+    var draw = function () {
+      if (!stretch) return;
+      L.polyline(stretch, {
+        color: colour, weight: 5, opacity: 0.85, lineCap: 'round'
+      }).addTo(trailLayer);
+    };
     for (var i = 1; i < pts.length; i++) {
-      L.polyline(
-        [[pts[i-1].lat, pts[i-1].lng], [pts[i].lat, pts[i].lng]],
-        { color: pts[i].color, weight: 5, opacity: 0.85, lineCap: 'round' }
-      ).addTo(trailLayer);
+      if (pts[i].color !== colour) {
+        draw();
+        stretch = [[pts[i-1].lat, pts[i-1].lng]];
+        colour = pts[i].color;
+      }
+      stretch.push([pts[i].lat, pts[i].lng]);
     }
+    draw();
 
     placeLayer.clearLayers();
     (data.places || []).forEach(function (p) {
@@ -167,6 +192,10 @@ export function JourneyMap({
   const webviewRef = useRef<WebView>(null);
   const readyRef = useRef(false);
   const [following, setFollowing] = useState(true);
+  const [failed, setFailed] = useState(false);
+  // A fresh WebView per attempt: reload() has no URL to go back to when the
+  // page was handed over as a string.
+  const [attempt, setAttempt] = useState(0);
 
   const payload = useMemo(
     () =>
@@ -212,6 +241,7 @@ export function JourneyMap({
   return (
     <View style={styles.container}>
       <WebView
+        key={attempt}
         ref={webviewRef}
         originWhitelist={["*"]}
         source={{ html: BASE_HTML }}
@@ -234,13 +264,14 @@ export function JourneyMap({
           try {
             const data = JSON.parse(event.nativeEvent.data);
             if (data.following === false) setFollowing(false);
+            if (data.failed === true) setFailed(true);
           } catch {
             // Nothing actionable in a malformed message.
           }
         }}
       />
 
-      {!following ? (
+      {!following && !failed ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Recentre the map on your position"
@@ -251,7 +282,19 @@ export function JourneyMap({
         </Pressable>
       ) : null}
 
-      {latitude == null ? (
+      {failed ? (
+        <MapUnavailable
+          detail="AURA is still monitoring your journey."
+          onRetry={() => {
+            readyRef.current = false;
+            setFailed(false);
+            setFollowing(true);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : null}
+
+      {latitude == null && !failed ? (
         <View style={styles.waiting} pointerEvents="none">
           <Text style={styles.waitingLabel}>Waiting for GPS…</Text>
         </View>
@@ -263,9 +306,10 @@ export function JourneyMap({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+    // The sheet below grows with its content and the font size. It scrolls once
+    // the map is down to this, rather than squeezing it out entirely.
+    minHeight: 140,
     backgroundColor: colors.surfaceMuted,
-    borderBottomColor: colors.border,
-    borderBottomWidth: 1,
     overflow: "hidden",
   },
   webview: {
@@ -280,7 +324,7 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radius.sm,
     borderWidth: 1,
-    minHeight: 44,
+    minHeight: touchTarget.min,
     justifyContent: "center",
     paddingHorizontal: space.default,
   },

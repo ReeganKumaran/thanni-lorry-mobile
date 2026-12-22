@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
-import { Dimensions, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { ConnectionBadge } from "../components/ConnectionBadge";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { HoldButton } from "../components/HoldButton";
 import { CheckPathButton, JourneyCamera } from "../components/JourneyCamera";
 import {
@@ -11,11 +12,12 @@ import {
 } from "../services/panicKeys";
 import { JourneyMap } from "../components/JourneyMap";
 import { JourneyStats } from "../components/JourneyStats";
+import { Notice } from "../components/Notice";
 import { PlacePanel } from "../components/PlacePanel";
 import { PlacePickerModal } from "../components/PlacePickerModal";
 import { VoiceButton } from "../components/VoiceButton";
 import { TelemetryPanel } from "../components/TelemetryPanel";
-import { presentSafetyState } from "../constants/safety";
+import { isCalm, presentSafetyState } from "../constants/safety";
 import {
   colors,
   fontSize,
@@ -24,9 +26,12 @@ import {
   space,
   touchTarget,
 } from "../constants/theme";
-import type { JourneyMonitor } from "../hooks/useJourneyMonitor";
+import type { JourneyMonitor, Telemetry } from "../hooks/useJourneyMonitor";
 import { useCameraPerception } from "../hooks/useCameraPerception";
 import { useVoiceControl } from "../hooks/useVoiceControl";
+import { remainingRouteMeters } from "../services/routing";
+import { speak } from "../services/speech";
+import { findPlace } from "../types/api";
 
 type Props = {
   monitor: JourneyMonitor;
@@ -50,16 +55,21 @@ export function JourneyScreen({ monitor }: Props) {
     fix,
     online,
     queuedReadings,
-    respondingToCheck,
+    respondingWith,
     error,
     respond,
     stop,
     place,
     savePlace,
+    removePlace,
+    dismissError,
   } = monitor;
 
   const [pickingLabel, setPickingLabel] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
+  const [noRouteDismissed, setNoRouteDismissed] = useState(false);
+  const sheetRef = useRef<ScrollView>(null);
+  const detailsTopRef = useRef(0);
 
   // Ending a journey stops safety monitoring, so it asks once — but as a second
   // tap rather than a dialog, which would be its own thing to dismiss.
@@ -72,6 +82,21 @@ export function JourneyScreen({ monitor }: Props) {
     return subscribeToPanicKeys(() => respond("HELP", { silent: true }));
   }, [respond]);
 
+  // Bring the details into view: on a small screen they open below the fold.
+  useEffect(() => {
+    if (!showDetails) return;
+    const timer = setTimeout(
+      () => sheetRef.current?.scrollTo({ y: detailsTopRef.current, animated: true }),
+      50,
+    );
+    return () => clearTimeout(timer);
+  }, [showDetails]);
+
+  // An error sits at the top of the sheet, which may be scrolled past it.
+  useEffect(() => {
+    if (error) sheetRef.current?.scrollTo({ y: 0, animated: true });
+  }, [error]);
+
   useEffect(() => {
     if (!confirmEnd) return;
     // Long enough for a screen reader to announce the confirm prompt and the
@@ -82,18 +107,30 @@ export function JourneyScreen({ monitor }: Props) {
 
   const destination = journey?.destination.name ?? null;
   const presentation = presentSafetyState(safetyState);
-  const headline = place.paused ? `At ${place.current}` : presentation.headline;
-  const statusColor = place.paused ? colors.statusSafe : presentation.color;
+  // Being at a saved place pauses the checks, not an SOS. Once the state is
+  // anything but calm it has to show, or "Your trusted contact has been
+  // notified" is hidden behind "At Home".
+  const restingAt = place.paused && isCalm(safetyState) ? place.current : null;
+  const headline = restingAt ? `At ${restingAt}` : presentation.headline;
+  const statusColor = restingAt ? colors.statusSafe : presentation.color;
+
+  const hasRoute = plannedRoute.length >= 2;
+  const remainingMeters =
+    hasRoute && lastReading ? remainingRouteMeters(plannedRoute, lastReading) : null;
 
   // "Where am I?" — one sentence, per AURA_DESIGN.md section 31.
   const describeLocation = () => {
     if (place.current) return `You're at ${place.current}.`;
     const destinationName = destination ?? "your destination";
-    if (!telemetry) return `You're on your way to ${destinationName}.`;
-    if (telemetry.deviationMeters >= 50) {
+    if (telemetry && telemetry.deviationMeters >= 50) {
       return `You're about ${Math.round(telemetry.deviationMeters)} metres off your route to ${destinationName}.`;
     }
-    return `You're on route to ${destinationName}.`;
+    // Without a planned route there is nothing to be "on".
+    if (!telemetry || !hasRoute) return `You're on your way to ${destinationName}.`;
+    // "How far?" lands here too, so say how far.
+    return remainingMeters != null
+      ? `You're on route to ${destinationName}, with about ${spokenDistance(remainingMeters)} to go.`
+      : `You're on route to ${destinationName}.`;
   };
 
   // The camera is the last leg of the perception chain: frames go to the edge
@@ -118,51 +155,61 @@ export function JourneyScreen({ monitor }: Props) {
     onScan: perception.scanNow,
   });
 
-  const mapLatitude = lastReading?.latitude ?? journey?.origin.latitude ?? 13.0827;
-  const mapLongitude = lastReading?.longitude ?? journey?.origin.longitude ?? 80.2707;
+  const endJourney = () => {
+    if (!confirmEnd) {
+      setConfirmEnd(true);
+      return;
+    }
+    setConfirmEnd(false);
+    void stop();
+    speak("Journey ended. AURA has stopped monitoring.", "navigation", { repeat: true });
+  };
 
   return (
     <View style={styles.screen}>
       {/* Status strip — the one thing that must be readable at a glance. */}
       <View style={styles.statusBar}>
-        <View style={styles.statusText}>
-          <Text
-            accessibilityRole="header"
-            style={[styles.headline, { color: statusColor }]}
-            numberOfLines={2}
-          >
-            {presentation.marker} {headline}
-          </Text>
-          {destination ? (
-            <Text style={styles.destination} numberOfLines={1}>
-              To {destination}
+        <View style={styles.statusRow}>
+          <View style={styles.statusText}>
+            <Text
+              accessibilityRole="header"
+              // The marker is a shape for the eye. Read out, it is "black circle".
+              accessibilityLabel={headline}
+              style={[styles.headline, { color: statusColor }]}
+            >
+              {presentation.marker} {headline}
             </Text>
-          ) : null}
+            {destination ? (
+              <Text style={styles.destination} numberOfLines={1}>
+                To {destination}
+              </Text>
+            ) : null}
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              confirmEnd ? "Tap again to end the journey" : "End journey"
+            }
+            accessibilityHint="Stops sharing your location with AURA."
+            onPress={endJourney}
+            style={({ pressed }) => [
+              styles.endButton,
+              confirmEnd && styles.endButtonConfirm,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={[styles.endLabel, confirmEnd && styles.endLabelConfirm]}>
+              {confirmEnd ? "Tap to confirm" : "End"}
+            </Text>
+          </Pressable>
         </View>
+
+        {/* On its own line: beside the headline it left so little room that
+            "Your trusted contact has been notified." wrapped word by word. */}
         {!online ? (
           <ConnectionBadge online={online} queuedReadings={queuedReadings} />
         ) : null}
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            confirmEnd ? "Tap again to end the journey" : "End journey"
-          }
-          accessibilityHint="Stops sharing your location with AURA."
-          onPress={() => {
-            if (confirmEnd) {
-              setConfirmEnd(false);
-              void stop();
-            } else {
-              setConfirmEnd(true);
-            }
-          }}
-          style={[styles.endButton, confirmEnd && styles.endButtonConfirm]}
-        >
-          <Text style={[styles.endLabel, confirmEnd && styles.endLabelConfirm]}>
-            {confirmEnd ? "Tap to confirm" : "End"}
-          </Text>
-        </Pressable>
       </View>
 
       <JourneyMap
@@ -175,11 +222,22 @@ export function JourneyScreen({ monitor }: Props) {
         places={place.saved}
       />
 
-      <View style={styles.sheet}>
-        {error ? (
-          <View accessibilityRole="alert" style={styles.error}>
-            <Text style={styles.errorText}>{error}</Text>
-          </View>
+      {/* Scrolls, so opening the details or a large font size can never push
+          the controls below it off the screen. */}
+      <ScrollView
+        ref={sheetRef}
+        style={styles.sheet}
+        contentContainerStyle={styles.sheetContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        {error ? <ErrorNotice error={error} onDismiss={dismissError} /> : null}
+
+        {!hasRoute && !noRouteDismissed ? (
+          <Notice
+            tone="attention"
+            message="AURA couldn't plan a route, so it will notice long stops but not a wrong turn."
+            onDismiss={() => setNoRouteDismissed(true)}
+          />
         ) : null}
 
         <JourneyStats fix={fix} accuracyMeters={lastReading?.accuracy ?? null} />
@@ -190,69 +248,83 @@ export function JourneyScreen({ monitor }: Props) {
             they are the exceptional ones. */}
         <CheckPathButton perception={perception} />
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={showDetails ? "Hide journey details" : "Show journey details"}
-          accessibilityState={{ expanded: showDetails }}
-          onPress={() => setShowDetails((open) => !open)}
-          style={styles.detailsToggle}
+        <View
+          onLayout={(event) => {
+            detailsTopRef.current = event.nativeEvent.layout.y;
+          }}
+          style={styles.detailsBlock}
         >
-          <Text style={styles.detailsLabel} numberOfLines={1}>
-            {place.paused
-              ? `At ${place.current} — checks paused`
-              : telemetry
-                ? summarise(telemetry.deviationMeters, telemetry.inactivitySeconds)
-                : "Following your route"}
-          </Text>
-          <Text style={styles.detailsChevron}>{showDetails ? "Hide" : "Details"}</Text>
-        </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              showDetails ? "Hide journey details" : "Show journey details"
+            }
+            accessibilityState={{ expanded: showDetails }}
+            onPress={() => setShowDetails((open) => !open)}
+            style={({ pressed }) => [styles.detailsToggle, pressed && styles.pressed]}
+          >
+            <Text style={styles.detailsLabel} numberOfLines={1}>
+              {restingAt
+                ? `At ${restingAt} — checks paused`
+                : summarise(telemetry, remainingMeters)}
+            </Text>
+            <Text style={styles.detailsAction}>{showDetails ? "Hide" : "Details"}</Text>
+          </Pressable>
 
-        {isPanicGestureSupported ? (
-          <Text style={styles.panicHint}>{PANIC_GESTURE_HINT}</Text>
-        ) : null}
-
-        {showDetails ? (
-          <ScrollView style={styles.details} keyboardShouldPersistTaps="handled">
-            <View style={styles.detailsInner}>
+          {showDetails ? (
+            <>
               {/* Actionable first; telemetry is reference material. */}
               <PlacePanel
                 place={place}
                 canSave={lastReading !== null}
-                onSave={(label, radiusMeters) => void savePlace(label, undefined, radiusMeters)}
+                onSave={(label, radiusMeters) =>
+                  void savePlace(label, undefined, radiusMeters)
+                }
                 onPickOnMap={(label) => setPickingLabel(label)}
+                onRemove={(target) => void removePlace(target)}
               />
               <TelemetryPanel
                 telemetry={telemetry}
                 etaSeconds={journey?.route.eta_seconds ?? null}
                 distanceMeters={journey?.route.distance_meters ?? null}
+                remainingMeters={remainingMeters}
               />
-            </View>
-          </ScrollView>
-        ) : null}
+            </>
+          ) : null}
+        </View>
+      </ScrollView>
 
-        {/* Held, not tapped: this notifies a trusted contact and opens an
-            incident, and there is no quiet undo. */}
+      {/* Always on screen, always in the same place: these two have to be found
+          by memory, by someone who may not be looking. */}
+      <View style={styles.footer}>
         <VoiceButton
           listening={voice.listening}
           onPress={voice.listen}
           lastHeard={voice.lastHeard}
         />
 
+        {/* Held, not tapped: this notifies a trusted contact and opens an
+            incident, and there is no quiet undo. */}
         <HoldButton
           label="I need help"
           holdingLabel="Keep holding"
-          busy={respondingToCheck}
+          busy={respondingWith === "HELP"}
+          busyLabel="Calling for help…"
           onActivate={() => respond("HELP")}
           accessibilityHint="Notifies your trusted contact."
         />
+
+        {isPanicGestureSupported ? (
+          <Text style={styles.panicHint}>{PANIC_GESTURE_HINT}</Text>
+        ) : null}
       </View>
 
       <PlacePickerModal
         visible={pickingLabel !== null}
         label={pickingLabel ?? ""}
-        initialLatitude={mapLatitude}
-        initialLongitude={mapLongitude}
-        busy={place.saving}
+        current={findPlace(place.saved, pickingLabel ?? "") ?? null}
+        position={lastReading ?? journey?.origin ?? null}
+        busy={place.busyLabel !== null}
         onCancel={() => setPickingLabel(null)}
         onConfirm={(latitude, longitude, radiusMeters) => {
           const label = pickingLabel;
@@ -264,14 +336,29 @@ export function JourneyScreen({ monitor }: Props) {
   );
 }
 
+function formatDistance(meters: number): string {
+  // To the nearest ten: GPS is not better than that, and neither is a walker.
+  if (meters < 1000) return `${Math.round(meters / 10) * 10} m`;
+  return `${(meters / 1000).toFixed(1)} km`;
+}
+
+function spokenDistance(meters: number): string {
+  if (meters < 1000) return `${Math.round(meters / 10) * 10} metres`;
+  return `${(meters / 1000).toFixed(1)} kilometres`;
+}
+
 /** One short line, per AURA_DESIGN.md section 26: "420 m off route" beats a chart. */
-function summarise(deviationMeters: number, inactivitySeconds: number): string {
-  if (deviationMeters >= 50) return `${Math.round(deviationMeters)} m off route`;
-  if (inactivitySeconds >= 60) {
-    const minutes = Math.round(inactivitySeconds / 60);
+function summarise(telemetry: Telemetry | null, remainingMeters: number | null): string {
+  if (telemetry && telemetry.deviationMeters >= 50) {
+    return `${Math.round(telemetry.deviationMeters)} m off route`;
+  }
+  if (telemetry && telemetry.inactivitySeconds >= 60) {
+    const minutes = Math.round(telemetry.inactivitySeconds / 60);
     return `Stopped for ${minutes} minute${minutes === 1 ? "" : "s"}`;
   }
-  return "On your way";
+  return remainingMeters != null
+    ? `About ${formatDistance(remainingMeters)} to go`
+    : "On your way";
 }
 
 const styles = StyleSheet.create({
@@ -279,13 +366,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
+  pressed: {
+    opacity: 0.6,
+  },
   statusBar: {
+    gap: space.tight,
+    paddingHorizontal: space.default,
+    paddingVertical: space.tight,
+  },
+  statusRow: {
     alignItems: "center",
     flexDirection: "row",
     gap: space.compact,
-    paddingHorizontal: space.default,
-    paddingBottom: space.tight,
-    paddingTop: space.micro,
   },
   statusText: {
     flex: 1,
@@ -298,7 +390,7 @@ const styles = StyleSheet.create({
   },
   destination: {
     color: colors.textSecondary,
-    fontSize: fontSize.meta,
+    fontSize: fontSize.body,
   },
   endButton: {
     justifyContent: "center",
@@ -310,25 +402,40 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   endButtonConfirm: {
-    borderColor: colors.statusAttention,
+    borderColor: colors.statusRisk,
     backgroundColor: colors.surfaceMuted,
   },
   endLabel: {
-    color: colors.textSecondary,
-    fontSize: fontSize.meta,
+    color: colors.text,
+    fontSize: fontSize.body,
     fontWeight: fontWeight.medium,
   },
   endLabelConfirm: {
-    color: colors.statusAttention,
+    fontWeight: fontWeight.semibold,
   },
   sheet: {
     backgroundColor: colors.surface,
     borderTopColor: colors.border,
     borderTopWidth: 1,
+    // As tall as its content while there is room, then it scrolls.
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  sheetContent: {
     gap: space.compact,
-    paddingHorizontal: space.default,
-    paddingTop: space.default,
+    padding: space.default,
+  },
+  footer: {
+    backgroundColor: colors.surface,
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+    gap: space.compact,
     paddingBottom: space.default,
+    paddingHorizontal: space.default,
+    paddingTop: space.compact,
+  },
+  detailsBlock: {
+    gap: space.compact,
   },
   detailsToggle: {
     alignItems: "center",
@@ -349,30 +456,9 @@ const styles = StyleSheet.create({
     fontSize: fontSize.meta,
     textAlign: "center",
   },
-  detailsChevron: {
+  detailsAction: {
     color: colors.statusInfo,
-    fontSize: fontSize.meta,
+    fontSize: fontSize.body,
     fontWeight: fontWeight.medium,
-  },
-  details: {
-    // Enough room for the expanded place editor without burying the map.
-    // The map is flex:1, so it simply gives up the space while this is open.
-    maxHeight: Math.round(Dimensions.get("window").height * 0.42),
-  },
-  detailsInner: {
-    gap: space.compact,
-    paddingBottom: space.tight,
-  },
-  error: {
-    backgroundColor: colors.surface,
-    borderColor: colors.statusRisk,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    padding: space.compact,
-  },
-  errorText: {
-    color: colors.statusRisk,
-    fontSize: fontSize.meta,
-    lineHeight: 19,
   },
 });
