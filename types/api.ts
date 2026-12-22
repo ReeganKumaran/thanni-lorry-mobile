@@ -132,6 +132,12 @@ export type KnownPlace = {
   created_at: string;
 };
 
+/** The saved place with this label, however it was typed or spoken. */
+export function findPlace(places: KnownPlace[], label: string): KnownPlace | undefined {
+  const wanted = label.trim().toLowerCase();
+  return places.find((p) => p.label.toLowerCase() === wanted);
+}
+
 /** The labels offered as one-tap saves. */
 export const PLACE_LABELS = ["Home", "Office", "College"] as const;
 export type PlaceLabel = (typeof PLACE_LABELS)[number];

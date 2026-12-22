@@ -1,5 +1,6 @@
 /**
- * Client for the edge CV node (`thanni-lorry-backend/services/edge`).
+ * Client for the hazard detectors, reached through the backend at
+ * `/api/v1/perception`.
  *
  * The phone is a camera and a speaker here, nothing more. It uploads a frame
  * and reads back three things: what the node saw, the sentence the node wants
@@ -7,9 +8,10 @@
  * or decide (AURA_TRD.md section 5.1) — the node runs the models and the
  * backend fuses the result.
  *
- * Raw video never leaves the edge node: frames go laptop-side, are turned into
- * structured domain events there, and only those events are forwarded to the
- * API (PRD section 13). Nothing here uploads a frame to `services/api`.
+ * Raw video goes no further than that machine: frames are turned into structured
+ * domain events there, and only those events travel on (PRD section 13). "The
+ * node" below is whatever runs the detectors — a separate process once, inside
+ * `services/api` now — and the phone does not need to know which.
  */
 
 import { getApiBaseUrl } from "./config";
@@ -230,7 +232,7 @@ export async function processFrame(frame: FrameUpload): Promise<ProcessFrameResu
   } catch (error) {
     if (error instanceof EdgeError) throw error;
     if (error instanceof Error && error.name === "AbortError") {
-      throw new EdgeError("The edge node did not respond in time.", 0);
+      throw new EdgeError("The hazard check did not answer in time.", 0);
     }
     throw new EdgeError(`Can't reach AURA at ${getApiBaseUrl()}.`, 0);
   } finally {
@@ -245,10 +247,10 @@ async function describeFailure(res: Response): Promise<string> {
   } catch {
     // Non-JSON error body.
   }
-  return `Edge node returned ${res.status}.`;
+  return `The hazard check failed with status ${res.status}.`;
 }
 
-/** True when an edge node is answering. Used to decide whether to open the camera at all. */
+/** Whether the hazard detectors are answering. Shown before a journey starts. */
 export async function checkEdgeHealth(): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);

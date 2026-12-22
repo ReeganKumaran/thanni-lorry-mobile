@@ -23,6 +23,8 @@ type Identity = {
 };
 
 let cached: Identity | null = null;
+/** Shared, so two callers on a first launch cannot each mint an id. */
+let reading: Promise<Identity> | null = null;
 
 /** RFC-4122-shaped, from Math.random. This is a label, never a credential. */
 function newDeviceId(): string {
@@ -33,8 +35,15 @@ function newDeviceId(): string {
   });
 }
 
-async function read(): Promise<Identity> {
-  if (cached) return cached;
+function read(): Promise<Identity> {
+  if (cached) return Promise.resolve(cached);
+  reading ??= load().finally(() => {
+    reading = null;
+  });
+  return reading;
+}
+
+async function load(): Promise<Identity> {
   try {
     const info = await FileSystem.getInfoAsync(FILE);
     if (info.exists) {
@@ -57,11 +66,14 @@ async function read(): Promise<Identity> {
   return cached;
 }
 
-async function write(identity: Identity): Promise<void> {
+/** False when it could not be stored, and so will not outlast this session. */
+async function write(identity: Identity): Promise<boolean> {
   try {
     await FileSystem.writeAsStringAsync(FILE, JSON.stringify(identity));
+    return true;
   } catch {
     // Not fatal: the id stays good for this session, and the journey still runs.
+    return false;
   }
 }
 
@@ -73,11 +85,12 @@ export async function getTravellerName(): Promise<string | null> {
   return (await read()).travellerName;
 }
 
-export async function setTravellerName(name: string | null): Promise<void> {
+/** Resolves to false when the name will be forgotten once the app closes. */
+export async function setTravellerName(name: string | null): Promise<boolean> {
   const identity = await read();
   const trimmed = name?.trim() ?? "";
   cached = { ...identity, travellerName: trimmed.length > 0 ? trimmed.slice(0, 60) : null };
-  await write(cached);
+  return write(cached);
 }
 
 /** A human name for the handset, e.g. "Sai's iPhone". */

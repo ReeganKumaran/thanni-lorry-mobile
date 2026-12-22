@@ -24,6 +24,13 @@ import { getApiBaseUrl, getApiOrigin } from "./config";
 /** Requests are short-lived: a stalled phone radio should not wedge the queue. */
 const REQUEST_TIMEOUT_MS = 8000;
 
+/**
+ * Opening a journey and searching for a place make the backend call a geocoder
+ * and a router of its own before it can answer. Giving up at the usual limit
+ * reported a failure while the journey was still being created behind it.
+ */
+const PLANNING_TIMEOUT_MS = 20_000;
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -31,6 +38,20 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
     this.status = status;
+  }
+
+  /**
+   * True when the same request might succeed in a moment: nothing answered, the
+   * server was busy, or it failed on its own side. Any other 4xx is a refusal
+   * that sending again will not change.
+   */
+  get retryable(): boolean {
+    return (
+      this.status === 0 ||
+      this.status === 408 ||
+      this.status === 429 ||
+      this.status >= 500
+    );
   }
 }
 
@@ -79,6 +100,13 @@ async function describeFailure(res: Response): Promise<string> {
     const body = await res.json();
     const detail = (body as { detail?: unknown }).detail;
     if (typeof detail === "string") return detail;
+    // FastAPI reports validation failures as a list of { loc, msg } objects.
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: { msg?: unknown }) => item?.msg)
+        .filter((msg): msg is string => typeof msg === "string");
+      if (messages.length > 0) return messages.join(". ");
+    }
   } catch {
     // Fall through to the generic message.
   }
@@ -96,10 +124,11 @@ export async function checkHealth(): Promise<boolean> {
 }
 
 export function createJourney(body: CreateJourneyBody): Promise<Journey> {
-  return request<Journey>("/journeys", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+  return request<Journey>(
+    "/journeys",
+    { method: "POST", body: JSON.stringify(body) },
+    { timeoutMs: PLANNING_TIMEOUT_MS },
+  );
 }
 
 export function completeJourney(journeyId: string): Promise<Journey> {
@@ -188,7 +217,11 @@ export function searchPlaces(
     params.set("latitude", String(near.latitude));
     params.set("longitude", String(near.longitude));
   }
-  return request<GeocodeResult[]>(`/places/search?${params.toString()}`);
+  return request<GeocodeResult[]>(
+    `/places/search?${params.toString()}`,
+    {},
+    { timeoutMs: PLANNING_TIMEOUT_MS },
+  );
 }
 
 /**
