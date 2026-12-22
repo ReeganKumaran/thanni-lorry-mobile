@@ -106,9 +106,37 @@ export function getApiBaseUrl(): string {
 }
 
 /**
+ * Turn what someone typed into an origin, or null when it cannot be a host.
+ *
+ * A pasted path is dropped, since the API prefix is added later. A bare host
+ * with no port is almost always meant to hit the service's own port — but an
+ * https address is a tunnel or a proxy, and those answer on 443. Adding :8000
+ * to one made every tunnel unreachable.
+ */
+function toOrigin(value: string, defaultPort: number): string | null {
+  const match = normalize(value).match(
+    /^(https?):\/\/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?(?:[/?#].*)?$/i,
+  );
+  if (!match) return null;
+
+  const scheme = match[1].toLowerCase();
+  const host = match[2];
+  if (match[3] !== undefined) {
+    const port = Number(match[3]);
+    return port >= 1 && port <= 65_535 ? `${scheme}://${host}:${port}` : null;
+  }
+  return scheme === "https" ? `https://${host}` : `http://${host}:${defaultPort}`;
+}
+
+/** Whether `setApiOrigin` would accept this. Empty is valid: it means automatic. */
+export function isValidHost(value: string): boolean {
+  return asHostString(value) === null || toOrigin(value, API_PORT) !== null;
+}
+
+/**
  * Point the app at a different backend at runtime. Accepts a bare host
  * ("192.168.1.10"), host:port, or a full URL. Pass null to fall back to
- * automatic resolution.
+ * automatic resolution. Anything that is not a host leaves the setting alone.
  */
 export function setApiOrigin(value: string | null): string {
   const host = asHostString(value);
@@ -117,13 +145,8 @@ export function setApiOrigin(value: string | null): string {
     return getApiOrigin();
   }
 
-  let candidate = normalize(host);
-  // A bare host with no port is almost always meant to hit the API port.
-  if (!/:\d+$/.test(candidate.replace(/^https?:\/\//i, ""))) {
-    candidate = `${candidate}:${API_PORT}`;
-  }
-  overrideBaseUrl = candidate;
-  return overrideBaseUrl;
+  overrideBaseUrl = toOrigin(host, API_PORT) ?? overrideBaseUrl;
+  return getApiOrigin();
 }
 
 /** True when the user has pinned a host by hand. */
@@ -139,10 +162,6 @@ export function setEdgeOrigin(value: string | null): string {
     return getEdgeOrigin();
   }
 
-  let candidate = normalize(host);
-  if (!/:\d+$/.test(candidate.replace(/^https?:\/\//i, ""))) {
-    candidate = `${candidate}:${EDGE_PORT}`;
-  }
-  overrideEdgeUrl = candidate;
-  return overrideEdgeUrl;
+  overrideEdgeUrl = toOrigin(host, EDGE_PORT) ?? overrideEdgeUrl;
+  return getEdgeOrigin();
 }

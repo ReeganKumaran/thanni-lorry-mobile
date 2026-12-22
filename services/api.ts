@@ -31,6 +31,20 @@ export class ApiError extends Error {
     this.name = "ApiError";
     this.status = status;
   }
+
+  /**
+   * True when the same request might succeed in a moment: nothing answered, the
+   * server was busy, or it failed on its own side. Any other 4xx is a refusal
+   * that sending again will not change.
+   */
+  get retryable(): boolean {
+    return (
+      this.status === 0 ||
+      this.status === 408 ||
+      this.status === 429 ||
+      this.status >= 500
+    );
+  }
 }
 
 async function request<T>(
@@ -78,6 +92,13 @@ async function describeFailure(res: Response): Promise<string> {
     const body = await res.json();
     const detail = (body as { detail?: unknown }).detail;
     if (typeof detail === "string") return detail;
+    // FastAPI reports validation failures as a list of { loc, msg } objects.
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: { msg?: unknown }) => item?.msg)
+        .filter((msg): msg is string => typeof msg === "string");
+      if (messages.length > 0) return messages.join(". ");
+    }
   } catch {
     // Fall through to the generic message.
   }

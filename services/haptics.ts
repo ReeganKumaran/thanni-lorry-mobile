@@ -41,6 +41,11 @@ export function cancelledFeedback(): void {
   safely(() => Haptics.selectionAsync());
 }
 
+/** The action was attempted and did not go through. Not the activation burst. */
+export function failedFeedback(): void {
+  safely(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
+}
+
 /** A safety check is waiting for an answer. */
 export function alertFeedback(): void {
   safely(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));

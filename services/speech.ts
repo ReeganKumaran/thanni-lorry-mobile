@@ -44,6 +44,8 @@ const SPEECH_OPTIONS: Speech.SpeechOptions = {
 
 let enabled = true;
 let speakingPriority: AudioPriority | null = null;
+/** Identifies the utterance that currently holds the floor. */
+let currentUtterance = 0;
 const lastSpokenAt = new Map<string, number>();
 
 export function setVoiceGuidanceEnabled(next: boolean): void {
@@ -55,12 +57,26 @@ export function isVoiceGuidanceEnabled(): boolean {
   return enabled;
 }
 
-export function speak(text: string, priority: AudioPriority = "environment"): void {
+type SpeakOptions = {
+  /** Say it even if the same line was only just said. */
+  repeat?: boolean;
+};
+
+export function speak(
+  text: string,
+  priority: AudioPriority = "environment",
+  { repeat = false }: SpeakOptions = {},
+): void {
   if (!enabled || !text.trim()) return;
 
   const now = Date.now();
-  const previous = lastSpokenAt.get(text);
-  if (previous !== undefined && now - previous < REPEAT_SUPPRESSION_MS) return;
+  // Suppression is for narration nobody asked for. "requested" is the answer to
+  // a question, and asking "Check the path" twice in twenty seconds used to get
+  // a reply the first time and silence the second.
+  if (!repeat && priority !== "requested") {
+    const previous = lastSpokenAt.get(text);
+    if (previous !== undefined && now - previous < REPEAT_SUPPRESSION_MS) return;
+  }
 
   if (speakingPriority !== null) {
     // Something more urgent is already being said.
@@ -74,18 +90,22 @@ export function speak(text: string, priority: AudioPriority = "environment"): vo
 
   lastSpokenAt.set(text, now);
   speakingPriority = priority;
+  currentUtterance += 1;
+  const utterance = currentUtterance;
+
+  // The callbacks arrive asynchronously. When a line is cut off by a more
+  // urgent one, its `onStopped` lands *after* the urgent line has taken the
+  // floor, so clearing unconditionally marked the floor free while a safety
+  // line was still being spoken — and the next remark was let through.
+  const release = () => {
+    if (utterance === currentUtterance) speakingPriority = null;
+  };
 
   Speech.speak(text, {
     ...SPEECH_OPTIONS,
-    onDone: () => {
-      speakingPriority = null;
-    },
-    onStopped: () => {
-      speakingPriority = null;
-    },
-    onError: () => {
-      speakingPriority = null;
-    },
+    onDone: release,
+    onStopped: release,
+    onError: release,
   });
 }
 
@@ -94,11 +114,11 @@ export function speak(text: string, priority: AudioPriority = "environment"): vo
  * Said even if it was just said, and outranks everything else.
  */
 export function speakUrgent(text: string): void {
-  lastSpokenAt.delete(text);
-  speak(text, "safety");
+  speak(text, "safety", { repeat: true });
 }
 
 export function stopSpeaking(): void {
   void Speech.stop();
+  currentUtterance += 1;
   speakingPriority = null;
 }

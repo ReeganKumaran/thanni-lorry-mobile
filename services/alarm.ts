@@ -18,7 +18,14 @@ type LoadedSound = AudioNamespace.Sound;
 /** undefined = not tried yet, null = tried and unavailable. */
 let expoAv: ExpoAv | null | undefined;
 let sound: LoadedSound | null = null;
-let loading = false;
+/** Shared by every caller, so starting the alarm mid-load waits for it. */
+let loading: Promise<LoadedSound | null> | null = null;
+/**
+ * Whether the hold still wants the alarm. Starting is asynchronous, so a
+ * release can land between "start" and the first note; without this the tone
+ * began after the finger had lifted and nothing was left to stop it.
+ */
+let wanted = false;
 
 /**
  * expo-av is probed for, then required — never imported outright.
@@ -69,14 +76,18 @@ export function isAlarmAvailable(): boolean {
  * this app did on a real device until expo-file-system was added, and nothing
  * anywhere reported it. Do not drop that dependency.
  */
-async function ensureLoaded(): Promise<LoadedSound | null> {
-  if (sound) return sound;
-  if (loading) return null;
+function ensureLoaded(): Promise<LoadedSound | null> {
+  if (sound) return Promise.resolve(sound);
+  loading ??= load().finally(() => {
+    loading = null;
+  });
+  return loading;
+}
 
+async function load(): Promise<LoadedSound | null> {
   const av = loadExpoAv();
   if (!av) return null;
 
-  loading = true;
   try {
     await av.Audio.setAudioModeAsync({
       playsInSilentModeIOS: true,
@@ -92,8 +103,6 @@ async function ensureLoaded(): Promise<LoadedSound | null> {
   } catch {
     // No audio route on this device; the haptics still carry the escalation.
     return null;
-  } finally {
-    loading = false;
   }
 }
 
@@ -103,17 +112,21 @@ export function prepareAlarm(): void {
 }
 
 export async function startAlarm(): Promise<void> {
+  wanted = true;
   const player = await ensureLoaded();
-  if (!player) return;
+  if (!player || !wanted) return;
   try {
     await player.setPositionAsync(0);
+    if (!wanted) return;
     await player.playAsync();
+    if (!wanted) await player.stopAsync();
   } catch {
     // Nothing to do — never let the alarm failing block the SOS itself.
   }
 }
 
 export async function stopAlarm(): Promise<void> {
+  wanted = false;
   if (!sound) return;
   try {
     await sound.stopAsync();

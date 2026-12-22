@@ -27,6 +27,9 @@ type Recognition = typeof import("expo-speech-recognition");
 
 let recognitionModule: Recognition | null | undefined;
 
+/** The session in progress. The recogniser is one shared device. */
+let activeSession: VoiceSession | null = null;
+
 /**
  * Loaded lazily and probed first — a static import of a missing native module
  * throws at evaluation time and takes the whole screen down with it. The same
@@ -64,7 +67,8 @@ export async function requestVoicePermission(): Promise<boolean> {
 }
 
 export type VoiceSession = {
-  stop: () => void;
+  /** `silent` reports an empty message, for when nobody needs to be told. */
+  stop: (options?: { silent?: boolean }) => void;
 };
 
 /**
@@ -117,10 +121,20 @@ export function listenOnce(
     return null;
   }
 
+  // Two screens can ask at once — a safety check can appear while the journey
+  // screen is still listening. Both would hear the same answer and act on it
+  // twice, so the newer one takes over, quietly.
+  activeSession?.stop({ silent: true });
+  activeSession = null;
+
   const { ExpoSpeechRecognitionModule } = mod;
   let finished = false;
   let bestPartial = "";
   const subscriptions: { remove: () => void }[] = [];
+
+  const session: VoiceSession = {
+    stop: ({ silent = false } = {}) => finish(null, silent ? "" : "Cancelled."),
+  };
 
   const cleanup = () => {
     subscriptions.forEach((s) => {
@@ -136,6 +150,7 @@ export function listenOnce(
   const finish = (result: VoiceResult | null, error?: string) => {
     if (finished) return;
     finished = true;
+    if (activeSession === session) activeSession = null;
     cleanup();
     try {
       ExpoSpeechRecognitionModule.stop();
@@ -242,9 +257,8 @@ export function listenOnce(
     return null;
   }
 
-  return {
-    stop: () => finish(null, "Cancelled."),
-  };
+  activeSession = session;
+  return session;
 }
 
 function describeError(code: string | undefined): string {
@@ -273,7 +287,15 @@ function describeError(code: string | undefined): string {
 const PATTERNS: { kind: VoiceIntent["kind"]; tests: RegExp[] }[] = [
   {
     kind: "help",
-    tests: [/\bhelp\b/, /\bemergency\b/, /\bsos\b/, /\bnot safe\b/, /\bin danger\b/],
+    tests: [
+      /\bhelp\b/,
+      /\bemergency\b/,
+      /\bsos\b/,
+      /\bnot safe\b/,
+      /\bin danger\b/,
+      // "I'm not okay" is a plea, and used to come back as "I didn't understand".
+      /\bi(?:'m| am)? not (?:okay|ok|alright|all right|fine)\b/,
+    ],
   },
   {
     kind: "safe",
@@ -352,13 +374,44 @@ export const VOICE_BIASING_PHRASES: string[] = [
 const AFFIRMATIVE = /\b(?:yes|yeah|yep|yup|correct|right|confirm|do it|please do)\b/;
 const NEGATIVE = /\b(?:no|nope|cancel|never mind|nevermind|stop|wrong)\b/;
 
+/**
+ * "I don't need help", "no help needed" — the word is there, the plea is not.
+ *
+ * Kept to whole phrases with nothing in between. A looser match would read "I
+ * don't want to stay here, help" or "no, help me" as turning help down.
+ */
+const DECLINED_HELP = new RegExp(
+  [
+    "\\b(?:don't|dont|do not|no longer) (?:need|want|require) (?:any |your |the )?help\\b",
+    "\\b(?:didn't|didnt|did not) (?:say|need|want|ask for|call for) (?:any |i need(?:ed)? )?help\\b",
+    "\\bno help (?:needed|required|necessary)\\b",
+    "\\bno need (?:for|of) help\\b",
+  ].join("|"),
+);
+
+/** Some recognisers return a typographic apostrophe, which no pattern here has. */
+function normalise(transcript: string): string {
+  return transcript.toLowerCase().replace(/[\u2018\u2019]/g, "'").trim();
+}
+
 export function isAffirmative(transcript: string): boolean {
-  const t = transcript.toLowerCase();
+  const t = normalise(transcript);
   return AFFIRMATIVE.test(t) && !NEGATIVE.test(t);
 }
 
 export function isNegative(transcript: string): boolean {
-  return NEGATIVE.test(transcript.toLowerCase());
+  const t = normalise(transcript);
+  return NEGATIVE.test(t) || DECLINED_HELP.test(t);
+}
+
+/**
+ * True when the traveller mentions help only to turn it down.
+ *
+ * It never cancels anything by itself: a misheard "don't" must not silence
+ * someone who needs help, so callers ask instead of escalating.
+ */
+export function isDecliningHelp(transcript: string): boolean {
+  return DECLINED_HELP.test(normalise(transcript));
 }
 
 /**
@@ -389,7 +442,7 @@ export function parseBestIntent(result: {
 }
 
 export function parseIntent(rawTranscript: string): VoiceIntent {
-  const transcript = rawTranscript.toLowerCase().trim().replace(/[.?!]+$/, "");
+  const transcript = normalise(rawTranscript).replace(/[.?!]+$/, "");
 
   // Help wins over everything: never let a longer phrase swallow a plea.
   for (const { kind, tests } of PATTERNS) {

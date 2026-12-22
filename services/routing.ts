@@ -82,6 +82,48 @@ function straightLineMeters(
   return Math.hypot(dLat, dLng);
 }
 
+/**
+ * How much of a planned route is still ahead, measured along the route from the
+ * point on it nearest to the traveller. Null when there is no route to measure.
+ */
+export function remainingRouteMeters(
+  route: RoutePoint[],
+  position: { latitude: number; longitude: number },
+): number | null {
+  if (route.length < 2) return null;
+
+  // Flat-earth metres around the traveller: exact enough over a walk.
+  const metresPerDegree = 111_320;
+  const lngScale = metresPerDegree * Math.cos((position.latitude * Math.PI) / 180);
+  const points = route.map(([lng, lat]) => ({
+    x: (lng - position.longitude) * lngScale,
+    y: (lat - position.latitude) * metresPerDegree,
+  }));
+
+  let nearest = Infinity;
+  let walkedToNearest = 0;
+  let total = 0;
+
+  for (let i = 1; i < points.length; i += 1) {
+    const from = points[i - 1];
+    const dx = points[i].x - from.x;
+    const dy = points[i].y - from.y;
+    const length = Math.hypot(dx, dy);
+    const along =
+      length === 0
+        ? 0
+        : Math.min(1, Math.max(0, -(from.x * dx + from.y * dy) / (length * length)));
+    const away = Math.hypot(from.x + along * dx, from.y + along * dy);
+    if (away < nearest) {
+      nearest = away;
+      walkedToNearest = total + along * length;
+    }
+    total += length;
+  }
+
+  return Math.max(0, total - walkedToNearest);
+}
+
 /** The honest fallback: a direct line between the two real points. */
 export function directRoute(
   from: { latitude: number; longitude: number },

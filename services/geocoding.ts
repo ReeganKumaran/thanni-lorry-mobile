@@ -19,7 +19,8 @@ const USER_AGENT = "AURA-Safety-Companion/0.1 (accessibility journey monitor)";
 const MIN_REQUEST_INTERVAL_MS = 1100;
 const REQUEST_TIMEOUT_MS = 10_000;
 
-let lastRequestAt = 0;
+/** When the next request may leave. */
+let nextSlotAt = 0;
 
 export type GeoResult = {
   /** Full address as OSM knows it. */
@@ -30,10 +31,16 @@ export type GeoResult = {
   longitude: number;
 };
 
+/**
+ * Claims its slot before waiting. Claiming afterwards let two overlapping calls
+ * measure the same gap and then leave together, which is exactly what the usage
+ * policy forbids.
+ */
 async function throttle(): Promise<void> {
-  const wait = lastRequestAt + MIN_REQUEST_INTERVAL_MS - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastRequestAt = Date.now();
+  const now = Date.now();
+  const slot = Math.max(now, nextSlotAt);
+  nextSlotAt = slot + MIN_REQUEST_INTERVAL_MS;
+  if (slot > now) await new Promise((resolve) => setTimeout(resolve, slot - now));
 }
 
 async function nominatim<T>(path: string): Promise<T> {

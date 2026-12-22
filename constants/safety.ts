@@ -68,7 +68,13 @@ export function presentSafetyState(state: SafetyState): SafetyPresentation {
   return PRESENTATION[state] ?? PRESENTATION.SAFE;
 }
 
-/** States that mean AURA is actively waiting on the traveller. */
-export function isAwaitingResponse(state: SafetyState): boolean {
-  return state === "CHECKING";
+/**
+ * States where nothing is being asked of the traveller. Both read as "You're on
+ * track." on screen, so both should behave that way everywhere else too.
+ */
+export function isCalm(state: SafetyState): boolean {
+  return state === "SAFE" || state === "RESOLVED";
 }
+
+/** 112 reaches the emergency services across India and the EU. */
+export const EMERGENCY_NUMBER = "112";
